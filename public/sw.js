@@ -45,8 +45,8 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Session data and live agent traffic must always come from the local server.
-  if (url.pathname.startsWith("/api/") || url.pathname === "/sw.js") return;
+  // Session data, Hub control endpoints and live agent traffic must always come from the server.
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/_hub/") || url.pathname === "/sw.js") return;
 
   // The manifest is runtime configuration. Bypass even entries left in an old
   // cache, including requests with a query string or navigation mode.

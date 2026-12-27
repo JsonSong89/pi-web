@@ -1,12 +1,12 @@
 import { Suspense } from "react";
-import { AppShell } from "@/components/AppShell";
+import { HubShell } from "@/components/HubShell";
 import { I18nProvider } from "@/hooks/useI18n";
 
 export default function Home() {
   return (
     <Suspense>
       <I18nProvider waitForLocale>
-        <AppShell />
+        <HubShell />
       </I18nProvider>
     </Suspense>
   );

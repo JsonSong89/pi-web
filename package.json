@@ -22,10 +22,14 @@
     "ios_saf 16.2"
   ],
   "bin": {
-    "pi-web": "bin/pi-web.js"
+    "pi-web": "bin/pi-web.js",
+    "pi-hub": "bin/pi-hub.js",
+    "pi-relay": "bin/pi-relay.js"
   },
   "files": [
     "bin",
+    "hub",
+    "relay",
     ".next",
     "!.next/cache",
     "!.next/dev",
@@ -44,10 +48,12 @@
     "build": "next build --webpack",
     "start": "node bin/rotate-preview-secrets.js && next start -H 127.0.0.1 -p 30141",
     "start:lan": "node bin/rotate-preview-secrets.js && next start -H 0.0.0.0 -p 30141",
+    "hub": "node bin/pi-hub.js",
+    "relay": "node bin/pi-relay.js",
     "lint": "eslint .",
     "test:terminal": "node e2e/terminal.mjs",
     "test:e2e": "node e2e/run.mjs",
-    "test": "node --experimental-strip-types --test \"app/**/*.test.mjs\" \"components/**/*.test.mjs\" \"hooks/**/*.test.mjs\" \"lib/**/*.test.mjs\" \"packaging/**/*.test.mjs\" \"public/**/*.test.mjs\" \"site/**/*.test.mjs\"",
+    "test": "node --experimental-strip-types --test \"app/**/*.test.mjs\" \"components/**/*.test.mjs\" \"hooks/**/*.test.mjs\" \"hub/**/*.test.mjs\" \"lib/**/*.test.mjs\" \"packaging/**/*.test.mjs\" \"public/**/*.test.mjs\" \"relay/**/*.test.mjs\" \"site/**/*.test.mjs\"",
     "release": "npm version patch -m \"Release v%s\""
   },
   "dependencies": {
@@ -71,7 +77,8 @@
     "semver": "7.8.6",
     "typebox": "1.3.27",
     "undici": "8.12.4",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
@@ -84,6 +91,7 @@
     "@types/react-syntax-highlighter": "^15.5.13",
     "@types/semver": "7.8.0",
     "@types/web-push": "^3.6.4",
+    "@types/ws": "^8.18.2",
     "ansi_up": "^6.0.6",
     "eslint": "^9",
     "eslint-config-next": "16.5.1",

@@ -10,14 +10,21 @@
  * (withTabOpen()), so a new tab opens the linked session whatever it inherits.
  */
 
+function activeAgentPrefix(): string {
+  const value = (globalThis as { __piHubActiveAgent?: unknown }).__piHubActiveAgent;
+  return typeof value === "string" && value.length > 0
+    ? `agent=${encodeURIComponent(value)}&`
+    : "";
+}
+
 /** A same-instance link to one session; the id is encoded, never a URL of its own. */
 export function sessionDeepLink(sessionId: string): string {
-  return `?session=${encodeURIComponent(sessionId)}`;
+  return `?${activeAgentPrefix()}session=${encodeURIComponent(sessionId)}`;
 }
 
 /** A same-instance fresh-composer link; cwd wins over any remembered session. */
 export function newSessionDeepLink(cwd: string): string {
-  return `?cwd=${encodeURIComponent(cwd)}`;
+  return `?${activeAgentPrefix()}cwd=${encodeURIComponent(cwd)}`;
 }
 
 export interface ActivationEvent {

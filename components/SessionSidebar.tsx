@@ -124,6 +124,7 @@ import { useSessionUiState } from "@/hooks/useSessionUiState";
 import { archiveViewState, filesFoldState, useSidebarMotion } from "@/hooks/useSidebarMotion";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { FileExplorer, type FileExplorerHandle, type FileExplorerToast } from "./FileExplorer";
+import { HubAgentSwitcher } from "./HubAgentSwitcher";
 import { PiWebTitle } from "./PiWebTitle";
 import { ProjectWorktreePicker, type ProjectWorktreePickerHandle, type WorktreeRemoval } from "./ProjectWorktreePicker";
 import { SessionSearch } from "./SessionSearch";
@@ -2748,6 +2749,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
           below the sessions there is nothing to choose: the brand stands
           there (the panel's anchor, the versions on a click), and the
           search is the sessions'. */}
+      <HubAgentSwitcher />
       <div ref={headerRef} className="sidebar-header">
         {stacked && <PiWebTitle onWidthChange={fitHeader} />}
         {!stacked && (
