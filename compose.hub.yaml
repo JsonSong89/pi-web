@@ -1,0 +1,18 @@
+services:
+  pi-hub:
+    image: ghcr.io/jsonsong89/pi-web-hub:latest
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PI_HUB_HOST: 0.0.0.0
+      PI_HUB_PORT: "30140"
+      PI_HUB_CONFIG: /home/node/.pi-hub/agents.json
+      PI_WEB_PASSWORD: ${PI_WEB_PASSWORD:?Set PI_WEB_PASSWORD in .env}
+      PI_WEB_ALLOWED_HOSTS: ${PI_WEB_ALLOWED_HOSTS:-}
+      PI_HUB_SELF_AGENT: ${PI_HUB_SELF_AGENT:-}
+    ports:
+      - "127.0.0.1:${PI_HUB_PORT:-30140}:30140"
+    volumes:
+      - ./data/hub:/home/node/.pi-hub
+      - ./data/pi:/home/node/.pi
+      - ./data/cwd:/home/node/pi-cwd
