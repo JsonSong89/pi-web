@@ -19,14 +19,13 @@ ENV NODE_ENV=production \
     PI_HUB_PORT=30140 \
     PI_HUB_CONFIG=/home/node/.pi-hub/agents.json \
     PI_WEB_NO_OPEN=1 \
-    PI_WEB_SKIP_VERSION_CHECK=1 \
-    SHELL=/bin/bash
+    PI_WEB_SKIP_VERSION_CHECK=1
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates git openssh-client \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /home/node/.pi-hub /home/node/.pi/agent /home/node/.agents/skills /home/node/pi-cwd \
-    && chown -R node:node /home/node/.pi-hub /home/node/.pi /home/node/.agents /home/node/pi-cwd
+    && mkdir -p /home/node/.pi-hub \
+    && chown -R node:node /home/node/.pi-hub
 
 WORKDIR /app
 COPY --from=build --chown=node:node /app/bin ./bin

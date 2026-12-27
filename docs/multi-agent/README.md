@@ -62,23 +62,14 @@ chmod 600 ~/.pi-hub/hub.env
 
 ### 2. 启动 Hub 服务
 
-**仅作中继 Hub（不注册 VPS 本机）：**
+Hub 进程本身只提供 Web UI 与隧道中继网关，不内置或绑定本机 Pi Agent（支持直接用 Docker 部署；如果 VPS 宿主机自身也需要作为节点接入，与其他主机一样在宿主机运行 `pi-relay` 接入即可，也可以选择不接入）：
 
 ```bash
 set -a && source ~/.pi-hub/hub.env && set +a
 node bin/pi-hub.js --host 0.0.0.0 --port 30140
 ```
 
-**同时将 VPS 自身注册为一个可管理节点（如 `vps-hub`）：**
-
-```bash
-set -a && source ~/.pi-hub/hub.env && set +a
-node bin/pi-hub.js --host 0.0.0.0 --port 30140 --register-self vps-hub
-```
-
-> 使用 `--register-self` 时，VPS 自身也会通过同一套回环中继隧道接入 Hub，并且自动获得调用其他暴露子 Agent 的 `RemoteAgent` 工具；同时你也可以按文件夹将 VPS 上的项目暴露为子 Agent。
-
-### 3. 使用 PM2 常驻运行
+### 3. 使用 PM2 常驻运行（或使用 `compose.hub.yaml` Docker 部署）
 
 ```bash
 cat > ~/.pi-hub/start-hub.sh << 'EOF'
@@ -88,7 +79,7 @@ set -a
 source ~/.pi-hub/hub.env
 set +a
 cd /work/code/pi-web
-exec node bin/pi-hub.js --host 0.0.0.0 --port 30140 --register-self vps-hub
+exec node bin/pi-hub.js --host 0.0.0.0 --port 30140
 EOF
 chmod 700 ~/.pi-hub/start-hub.sh
 
@@ -220,7 +211,7 @@ Hub 将主机节点与暴露的子 Agent 持久化保存在 `~/.pi-hub/agents.js
 
 ### 1. `pi-web` 内置自动加载
 
-通过 `pi-relay --spawn` 或 `pi-hub --register-self` 启动的节点会自动注册 `pi-hub-remote-agents` 扩展，向模型提供 5 个工具：
+通过 `pi-relay --spawn` 启动的节点会自动注册 `pi-hub-remote-agents` 扩展，向模型提供 5 个工具：
 
 - `list_remote_agents`：实时列出 Hub 上所有已启用的暴露子 Agent（含主机在线状态、目录、角色描述）
 - `RemoteAgent`：按 `subagent_name` 委派任务，支持前台等待（带流式进度更新）、`run_in_background: true` 后台运行并在完成后自动唤醒父会话、以及 `resume` 续聊同一远端会话

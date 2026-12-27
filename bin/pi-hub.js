@@ -18,7 +18,6 @@ function parseArgs(argv) {
     uiPort: Number(process.env.PI_HUB_UI_PORT || 0),
     uiUrl: process.env.PI_HUB_UI_URL || "",
     config: process.env.PI_HUB_CONFIG || "",
-    registerSelf: process.env.PI_HUB_SELF_AGENT || "",
     dev: false,
     allowUnauthenticated: false,
     help: false,
@@ -36,7 +35,6 @@ function parseArgs(argv) {
     else if (arg === "--ui-port") opts.uiPort = Number(next());
     else if (arg === "--ui-url") opts.uiUrl = next();
     else if (arg === "--config") opts.config = next();
-    else if (arg === "--register-self") opts.registerSelf = next();
     else if (arg === "--dev") opts.dev = true;
     else if (arg === "--allow-unauthenticated") opts.allowUnauthenticated = true;
     else throw new Error(`Unknown option: ${arg}`);
@@ -55,7 +53,6 @@ Options:
   --ui-url <url>              Attach to an existing local pi-web UI server instead of spawning one
   --ui-port <port>            Internal loopback port for spawned Next.js UI (default: random free port)
   --config <path>             Path to Hub agent registry file (default: ~/.pi-hub/agents.json)
-  --register-self <agent-id>  Also register & connect this VPS's own pi-web via loopback relay
   --dev                       Spawn "next dev" instead of "next start" for the UI server
   --allow-unauthenticated     Allow binding non-loopback host without PI_WEB_PASSWORD (not recommended)
   -h, --help                  Show this help message
@@ -152,17 +149,6 @@ async function main() {
   const { createHubServer } = await import(pathToFileURL(path.join(pkgDir, "hub", "server.ts")).href);
   const registry = new HubRegistry(opts.config || undefined);
 
-  let selfAgent = null;
-  if (opts.registerSelf) {
-    const selfId = opts.registerSelf.trim().toLowerCase();
-    const issued = registry.hasAgent(selfId)
-      ? registry.rotateToken(selfId)
-      : registry.createAgent({ id: selfId, displayName: selfId, description: "Hub host local Pi node" });
-    if (issued) {
-      selfAgent = { id: selfId, token: issued.token };
-    }
-  }
-
   let uiUrl = opts.uiUrl;
   let uiChild = null;
   if (!uiUrl) {
@@ -186,13 +172,6 @@ async function main() {
       env: {
         ...process.env,
         PI_WEB_HOSTNAME: opts.host,
-        ...(selfAgent
-          ? {
-              PI_HUB_URL: `http://127.0.0.1:${opts.port}`,
-              PI_HUB_AGENT_ID: selfAgent.id,
-              PI_HUB_AGENT_TOKEN: selfAgent.token,
-            }
-          : {}),
       },
       stdio: "inherit",
       windowsHide: true,
@@ -219,26 +198,8 @@ async function main() {
   console.info(`[pi-hub] Hub Gateway listening on http://${opts.host}:${opts.port}`);
   console.info(`[pi-hub] Tunnel endpoint: ws://${opts.host}:${opts.port}/_hub/tunnel`);
 
-  let selfRelay = null;
-  if (selfAgent) {
-    const { RelayClient } = await import(pathToFileURL(path.join(pkgDir, "relay", "client.ts")).href);
-    selfRelay = new RelayClient({
-      hubUrl: `ws://127.0.0.1:${opts.port}`,
-      agentId: selfAgent.id,
-      token: selfAgent.token,
-      targetUrl: uiUrl,
-      targetPassword: password || undefined,
-      meta: versions,
-      onStateChange: (state, detail) => {
-        console.info(`[pi-hub:self-relay:${selfAgent.id}] ${state}${detail ? ` (${detail})` : ""}`);
-      },
-    });
-    selfRelay.start();
-  }
-
   const shutdown = async () => {
     console.info("[pi-hub] shutting down...");
-    if (selfRelay) await selfRelay.stop();
     await hub.close();
     if (uiChild && uiChild.exitCode === null) {
       uiChild.kill("SIGTERM");
