@@ -1,0 +1,82 @@
+{
+  "version": 2,
+  "agents": [
+    {
+      "id": "vps-hub",
+      "displayName": "VPS 主控机",
+      "description": "公网 Ubuntu 24.04 服务器（Nginx、Docker Compose 生产环境）",
+      "tokenHash": "<由 Hub 自动生成的 SHA-256 哈希，请通过 UI 或 POST /_hub/api/agents 创建>",
+      "createdAt": "2026-12-27T08:00:00.000Z"
+    },
+    {
+      "id": "win-dev",
+      "displayName": "Windows 开发机",
+      "description": "本地 Windows 10 工作站，存放日常开发仓库与自动化脚本",
+      "tokenHash": "<由 Hub 自动生成的 SHA-256 哈希>",
+      "createdAt": "2026-12-27T08:05:00.000Z"
+    },
+    {
+      "id": "gpu-4090",
+      "displayName": "内网 RTX 4090 节点",
+      "description": "Linux CUDA 节点，安装有 PyTorch、vLLM 与压测工具链",
+      "tokenHash": "<由 Hub 自动生成的 SHA-256 哈希>",
+      "createdAt": "2026-12-27T08:10:00.000Z"
+    }
+  ],
+  "subagents": [
+    {
+      "name": "nginx-ops",
+      "displayName": "Nginx 运维排查专家",
+      "agentId": "vps-hub",
+      "cwd": "/etc/nginx",
+      "description": "只读检查 VPS 上的 Nginx 站点配置、反代规则与证书路径，不修改文件",
+      "presetPrompt": "你是这台 VPS 的 Nginx 运维排查专家。\n1. 先读取 /etc/nginx/conf.d 下的相关配置再下结论。\n2. 输出具体的配置文件路径、关键片段和排查建议。\n3. 当前为只读角色，不要尝试修改或重启服务。",
+      "toolPreset": "read-only",
+      "maxConcurrent": 2,
+      "maxTimeoutSec": 600,
+      "enabled": true,
+      "createdAt": "2026-12-27T08:15:00.000Z"
+    },
+    {
+      "name": "docker-deployer",
+      "displayName": "VPS Docker 服务管理员",
+      "agentId": "vps-hub",
+      "cwd": "/work/dc",
+      "description": "管理 /work/dc 下的 Docker Compose 服务，可执行状态查询、日志排查与受控重启",
+      "presetPrompt": "你是 /work/dc 目录下的 Docker Compose 运维助手。\n- 查看日志和容器状态优先使用 docker compose ps / logs。\n- 任何重启或重建容器操作前，先确认目标服务名并汇报变更前后健康状态。",
+      "toolPreset": "default",
+      "maxConcurrent": 1,
+      "maxTimeoutSec": 1200,
+      "enabled": true,
+      "createdAt": "2026-12-27T08:16:00.000Z"
+    },
+    {
+      "name": "pi-web-expert",
+      "displayName": "Pi Web 代码库专家",
+      "agentId": "win-dev",
+      "cwd": "D:\\code\\ai-tools\\pi-web",
+      "description": "熟悉 pi-web 仓库架构、Next.js 路由与测试体系，可进行代码分析、修改和跑单测",
+      "presetPrompt": "你是 pi-web 项目的核心研发专家。\n- 动手修改代码前先阅读 AGENTS.md 与相关 docs/agents/*.md。\n- 修改完成后务必运行 node_modules/.bin/tsc --noEmit 与对应单测验证，并返回简洁的改动摘要。",
+      "toolPreset": "default",
+      "defaultModel": "anthropic/claude-sonnet-4-5",
+      "thinkingLevel": "medium",
+      "maxConcurrent": 2,
+      "maxTimeoutSec": 1800,
+      "enabled": true,
+      "createdAt": "2026-12-27T08:20:00.000Z"
+    },
+    {
+      "name": "cuda-bench",
+      "displayName": "GPU 压测与训练助手",
+      "agentId": "gpu-4090",
+      "cwd": "/srv/gpu/benchmarks",
+      "description": "在 RTX 4090 机器上运行项目内的 CUDA/PyTorch 压测脚本并汇报显存与吞吐指标",
+      "presetPrompt": "你是 GPU 压测专家。运行任务前先用 nvidia-smi 确认显存空闲，结束后务必汇总显存峰值、吞吐量（tokens/s 或 samples/s）和耗时。",
+      "toolPreset": "default",
+      "maxConcurrent": 1,
+      "maxTimeoutSec": 3600,
+      "enabled": true,
+      "createdAt": "2026-12-27T08:25:00.000Z"
+    }
+  ]
+}
