@@ -340,7 +340,9 @@ export class RelayClient {
       this.reconnectTimer = null;
       this.connect();
     }, delayMs);
-    this.reconnectTimer.unref?.();
+    // Do NOT unref(): in standalone `pi-relay` mode there is no child process,
+    // so this timer must keep the Node event loop alive until reconnect runs.
+    // `stop()` explicitly clears `reconnectTimer` for clean shutdown.
   }
 
   private sendRaw(frame: Buffer): boolean {

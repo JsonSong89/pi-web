@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -52,6 +53,33 @@ test("pure pi-relay artifact has zero dependencies, bundles ws inline, and insta
   // Pack tarball and verify tiny size (< 150 KB!)
   const packed = await packPureRelay({ repoRoot: REPO_ROOT, outFile: join(workDir, "pi-relay.tgz") });
   assert.ok(packed.tarballBytes > 10_000 && packed.tarballBytes < 150_000, `Unexpected pi-relay.tgz size: ${packed.tarballBytes}`);
+
+  // Standalone pi-relay must stay alive during reconnect backoff (regression test for reconnectTimer.unref)
+  const unusedPort = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+  let output = "";
+  const child = spawn(
+    process.execPath,
+    [join(stageDir, "bin", "pi-relay.js"), "--hub", `ws://127.0.0.1:${unusedPort}`, "--name", "stay-alive-test", "--token", "pihub_test"],
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+  );
+  child.stdout.on("data", (d) => { output += d.toString(); });
+  child.stderr.on("data", (d) => { output += d.toString(); });
+  try {
+    await new Promise((r) => setTimeout(r, 1_500));
+    assert.equal(child.exitCode, null, `Standalone pi-relay exited prematurely during reconnect! output:\n${output}`);
+    assert.match(output, /reconnecting/);
+  } finally {
+    if (child.exitCode === null) child.kill("SIGTERM");
+    await new Promise((r) => child.once("exit", r));
+  }
 });
 
 test("pi-web-full artifact stages native Next.js build with next.config.mjs and host/hub bundles", { skip: !HAS_PROD_BUILD }, async () => {
