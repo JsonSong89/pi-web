@@ -999,6 +999,20 @@ export function HubAgentSwitcher() {
         <span className="hub-switcher-count">{onlineCount}/{hub.agents.length}</span>
         <span className="hub-switcher-caret" aria-hidden="true">▾</span>
       </button>
+      <button
+        type="button"
+        className="hub-switcher-subagents"
+        title={`暴露子 Agent（启用 ${enabledSubagentsCount} / 共 ${hub.subagents.length}）`}
+        aria-label={`暴露子 Agent（启用 ${enabledSubagentsCount} / 共 ${hub.subagents.length}）`}
+        onClick={() => {
+          setMenuOpen(false);
+          setManageTab("subagents");
+          setManageOpen(true);
+        }}
+      >
+        <span aria-hidden="true">✦</span>
+        <span>{enabledSubagentsCount}/{hub.subagents.length}</span>
+      </button>
 
       {menuOpen && (
         <div className="hub-switcher-menu" role="listbox" aria-label="已接入的 Pi Agent">
@@ -1054,17 +1068,6 @@ export function HubAgentSwitcher() {
               }}
             >
               + 管理 / 接入节点…
-            </button>
-            <button
-              type="button"
-              className="hub-switcher-manage-btn"
-              onClick={() => {
-                setMenuOpen(false);
-                setManageTab("subagents");
-                setManageOpen(true);
-              }}
-            >
-              ✦ 暴露子 Agent ({enabledSubagentsCount})…
             </button>
           </div>
         </div>
