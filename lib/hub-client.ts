@@ -392,6 +392,30 @@ export async function rotateHubAgentToken(id: string): Promise<{ agent: HubAgent
   return { agent: body.agent, token: body.token };
 }
 
+export async function reorderHubAgents(ids: string[]): Promise<void> {
+  if (state.status !== "hub") return;
+  const previous = state.agents;
+  const byId = new Map(previous.map((agent) => [agent.id, agent]));
+  const reordered = ids.map((id) => byId.get(id)).filter((agent): agent is HubAgentInfo => Boolean(agent));
+  if (reordered.length !== previous.length) return;
+  setState({ agents: reordered });
+  try {
+    const res = await nativeFetch("/_hub/api/agents/reorder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    const body = await res.json().catch(() => ({})) as { agents?: HubAgentInfo[]; error?: string };
+    if (!res.ok || !Array.isArray(body.agents)) {
+      throw new Error(body.error ?? `Failed to reorder agents (HTTP ${res.status})`);
+    }
+    setState({ agents: body.agents });
+  } catch (error) {
+    setState({ agents: previous });
+    throw error;
+  }
+}
+
 export async function deleteHubAgent(id: string): Promise<void> {
   const res = await nativeFetch(`/_hub/api/agents/${encodeURIComponent(id)}`, {
     method: "DELETE",

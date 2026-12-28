@@ -630,6 +630,21 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
       return;
     }
 
+    if (method === "POST" && pathname === "/_hub/api/agents/reorder") {
+      try {
+        const body = await readJsonBody(req);
+        if (!Array.isArray(body.ids) || body.ids.some((id) => typeof id !== "string")) {
+          writeJson(res, 400, { error: "ids must be an array of agent ids" });
+          return;
+        }
+        const agents = registry.reorderAgents(body.ids as string[]);
+        writeJson(res, 200, { agents });
+      } catch (error) {
+        writeJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+
     const rotateMatch = /^\/_hub\/api\/agents\/([^/]+)\/rotate-token$/.exec(pathname);
     if (method === "POST" && rotateMatch) {
       const agentId = decodeURIComponent(rotateMatch[1]);

@@ -88,3 +88,31 @@ test("HubRegistry persists hashed tokens, N folder-scoped subagents per host, an
   assert.equal(reloaded.getPublicAgent("mac-mini"), null);
   assert.equal(reloaded.listPublicSubagents().length, 0);
 });
+
+test("HubRegistry persists manual agent order and appends new agents", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pi-hub-order-"));
+  const file = path.join(dir, "agents.json");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const reg = new HubRegistry(file);
+  reg.createAgent({ id: "beta", displayName: "Beta" });
+  reg.createAgent({ id: "alpha", displayName: "Alpha" });
+  reg.createAgent({ id: "gamma", displayName: "Gamma" });
+  assert.deepEqual(reg.listPublicAgents().map((a) => a.id), ["alpha", "beta", "gamma"]);
+
+  assert.deepEqual(reg.reorderAgents(["gamma", "beta", "alpha"]).map((a) => a.id), ["gamma", "beta", "alpha"]);
+
+  // Order survives a reload and does not reshuffle when a host goes online.
+  const reloaded = new HubRegistry(file);
+  assert.deepEqual(reloaded.listPublicAgents().map((a) => a.id), ["gamma", "beta", "alpha"]);
+  reloaded.attachTunnel("beta", { close() {} }, {});
+  assert.deepEqual(reloaded.listPublicAgents().map((a) => a.id), ["gamma", "beta", "alpha"]);
+
+  // A newly created host joins the end once an explicit order exists.
+  reloaded.createAgent({ id: "delta", displayName: "Delta" });
+  assert.deepEqual(reloaded.listPublicAgents().map((a) => a.id), ["gamma", "beta", "alpha", "delta"]);
+
+  assert.throws(() => reloaded.reorderAgents(["gamma", "beta"]), /every existing agent/);
+  assert.throws(() => reloaded.reorderAgents(["gamma", "gamma", "beta", "alpha", "delta"]), /every existing agent/);
+  assert.throws(() => reloaded.reorderAgents(["gamma", "beta", "alpha", "missing"]), /every existing agent/);
+});

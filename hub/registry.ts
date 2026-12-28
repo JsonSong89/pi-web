@@ -11,6 +11,8 @@ export interface HubAgentRecord {
   description: string;
   tokenHash: string;
   createdAt: string;
+  /** Manual position set by drag sorting; missing means the default status/name order. */
+  order?: number;
 }
 
 export interface HubAgentRuntimeMeta {
@@ -199,6 +201,7 @@ export class HubRegistry<TTunnel extends HubTunnelHandle = HubTunnelHandle> {
             description: typeof raw.description === "string" ? raw.description.trim() : "",
             tokenHash: raw.tokenHash,
             createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
+            ...(typeof raw.order === "number" && Number.isFinite(raw.order) ? { order: raw.order } : {}),
           });
         }
       }
@@ -284,12 +287,19 @@ export class HubRegistry<TTunnel extends HubTunnelHandle = HubTunnelHandle> {
       throw new Error(`Agent "${id}" already exists.`);
     }
     const token = input.token?.trim() || generateAgentToken();
+    const orders = Array.from(this.records.values())
+      .map((existing) => existing.order)
+      .filter((order): order is number => typeof order === "number");
+    const order = orders.length === this.records.size && orders.length > 0
+      ? Math.max(...orders) + 1
+      : undefined;
     const record: HubAgentRecord = {
       id,
       displayName: input.displayName?.trim() || id,
       description: input.description?.trim() || "",
       tokenHash: hashAgentToken(token),
       createdAt: new Date().toISOString(),
+      ...(order !== undefined ? { order } : {}),
     };
     this.records.set(id, record);
     this.save();
@@ -404,11 +414,34 @@ export class HubRegistry<TTunnel extends HubTunnelHandle = HubTunnelHandle> {
     return record ? this.toPublicAgent(record) : null;
   }
 
+  reorderAgents(orderedIds: string[]): HubAgentPublicInfo[] {
+    const normalized = orderedIds.map((id) => normalizeAgentId(id));
+    if (normalized.length !== this.records.size || new Set(normalized).size !== normalized.length
+      || normalized.some((id) => !this.records.has(id))) {
+      throw new Error("Agent order must list every existing agent exactly once.");
+    }
+    normalized.forEach((id, index) => {
+      const record = this.records.get(id)!;
+      this.records.set(id, { ...record, order: index });
+    });
+    this.save();
+    this.notify();
+    return this.listPublicAgents();
+  }
+
   listPublicAgents(): HubAgentPublicInfo[] {
-    return Array.from(this.records.values())
+    const records = Array.from(this.records.values());
+    const allOrdered = records.length > 0 && records.every((record) => typeof record.order === "number");
+    return records
       .map((record) => this.toPublicAgent(record))
       .sort((a, b) => {
-        if (a.status !== b.status) return a.status === "online" ? -1 : 1;
+        if (allOrdered) {
+          const orderA = this.records.get(a.id)?.order ?? 0;
+          const orderB = this.records.get(b.id)?.order ?? 0;
+          if (orderA !== orderB) return orderA - orderB;
+        } else if (a.status !== b.status) {
+          return a.status === "online" ? -1 : 1;
+        }
         return a.displayName.localeCompare(b.displayName);
       });
   }

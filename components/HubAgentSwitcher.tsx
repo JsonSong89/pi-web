@@ -12,6 +12,7 @@ import {
   getHubSnapshot,
   inspectRemoteAgentCwd,
   listRemoteAgentProjects,
+  reorderHubAgents,
   rotateHubAgentToken,
   selectHubAgent,
   subscribeHubState,
@@ -33,6 +34,16 @@ function formatPlatform(platform?: string): string {
   if (platform === "win32") return "Windows";
   if (platform === "linux") return "Linux";
   return platform;
+}
+
+/** New order for a drag from sourceId onto targetId (before or after it); null when nothing moves. */
+function reorderIds(ids: readonly string[], sourceId: string, targetId: string, after: boolean): string[] | null {
+  if (sourceId === targetId || !ids.includes(sourceId) || !ids.includes(targetId)) return null;
+  const next = ids.filter((id) => id !== sourceId);
+  const targetIndex = next.indexOf(targetId);
+  if (targetIndex < 0) return null;
+  next.splice(targetIndex + (after ? 1 : 0), 0, sourceId);
+  return next.every((id, index) => id === ids[index]) ? null : next;
 }
 
 function RemoteFolderBrowser({
@@ -158,6 +169,8 @@ export function HubManageModal({
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [editNodeName, setEditNodeName] = useState("");
   const [editNodeDesc, setEditNodeDesc] = useState("");
+  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [nodeDrop, setNodeDrop] = useState<{ id: string; after: boolean } | null>(null);
 
   // --- Exposed subagents tab state ---
   const [editingSubName, setEditingSubName] = useState<string | null>(null);
@@ -292,6 +305,14 @@ export function HubManageModal({
     } finally {
       setBusy(false);
     }
+  };
+
+  const moveNode = (sourceId: string, targetId: string, after: boolean) => {
+    const ids = reorderIds(hub.agents.map((agent) => agent.id), sourceId, targetId, after);
+    if (!ids) return;
+    void reorderHubAgents(ids).catch((err) => {
+      setError(err instanceof Error ? err.message : String(err));
+    });
   };
 
   // --- Exposed subagents handlers ---
@@ -546,7 +567,31 @@ export function HubManageModal({
                   <div className="hub-empty-note">尚未注册任何节点。请先在上方新增节点并复制接入命令。</div>
                 ) : (
                   hub.agents.map((agent) => (
-                    <div key={agent.id} className="hub-agent-card">
+                    <div
+                      key={agent.id}
+                      className={`hub-agent-card${draggingNodeId === agent.id ? " is-dragging" : ""}${nodeDrop?.id === agent.id ? (nodeDrop.after ? " is-drop-after" : " is-drop-before") : ""}`}
+                      onDragOver={(event) => {
+                        if (!draggingNodeId || draggingNodeId === agent.id || editingNodeId === agent.id) return;
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = "move";
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        const after = event.clientY >= rect.top + rect.height / 2;
+                        setNodeDrop((prev) => prev?.id === agent.id && prev.after === after ? prev : { id: agent.id, after });
+                      }}
+                      onDragLeave={(event) => {
+                        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                        setNodeDrop((prev) => prev?.id === agent.id ? null : prev);
+                      }}
+                      onDrop={(event) => {
+                        if (!draggingNodeId || draggingNodeId === agent.id) return;
+                        event.preventDefault();
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        const after = event.clientY >= rect.top + rect.height / 2;
+                        moveNode(draggingNodeId, agent.id, after);
+                        setDraggingNodeId(null);
+                        setNodeDrop(null);
+                      }}
+                    >
                       {editingNodeId === agent.id ? (
                         <div className="hub-edit-inline">
                           <div className="hub-form-row">
@@ -578,6 +623,23 @@ export function HubManageModal({
                         <>
                           <div className="hub-agent-card-main">
                             <div className="hub-agent-card-title">
+                              <span
+                                className="hub-agent-drag-handle"
+                                draggable
+                                title="拖动排序"
+                                aria-hidden="true"
+                                onDragStart={(event) => {
+                                  setDraggingNodeId(agent.id);
+                                  event.dataTransfer.effectAllowed = "move";
+                                  event.dataTransfer.setData("text/plain", agent.id);
+                                }}
+                                onDragEnd={() => {
+                                  setDraggingNodeId(null);
+                                  setNodeDrop(null);
+                                }}
+                              >
+                                ⋮⋮
+                              </span>
                               <span className={`hub-dot ${agent.status === "online" ? "is-online" : "is-offline"}`} />
                               <strong>{agent.displayName}</strong>
                               <code className="hub-agent-id">{agent.id}</code>
@@ -942,6 +1004,8 @@ export function HubAgentSwitcher() {
   const [manageOpen, setManageOpen] = useState(false);
   const [manageTab, setManageTab] = useState<HubManageTab>("nodes");
   const containerRef = useRef<HTMLDivElement>(null);
+  const [draggedAgentId, setDraggedAgentId] = useState<string | null>(null);
+  const [agentDrop, setAgentDrop] = useState<{ id: string; after: boolean } | null>(null);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -973,6 +1037,10 @@ export function HubAgentSwitcher() {
     && active.meta?.piWebVersion
     && active.meta.piWebVersion !== hub.serverVersion,
   );
+  const moveAgent = (sourceId: string, targetId: string, after: boolean) => {
+    const ids = reorderIds(hub.agents.map((agent) => agent.id), sourceId, targetId, after);
+    if (ids) void reorderHubAgents(ids).catch(() => {});
+  };
 
   return (
     <div ref={containerRef} className="hub-switcher">
@@ -1022,7 +1090,41 @@ export function HubAgentSwitcher() {
             hub.agents.map((agent) => {
               const isSelected = agent.id === hub.activeAgent;
               return (
-                <div key={agent.id} className={`hub-switcher-item${isSelected ? " is-selected" : ""}`}>
+                <div
+                  key={agent.id}
+                  className={`hub-switcher-item${isSelected ? " is-selected" : ""}${draggedAgentId === agent.id ? " is-dragging" : ""}${agentDrop?.id === agent.id ? (agentDrop.after ? " is-drop-after" : " is-drop-before") : ""}`}
+                  draggable
+                  onDragStart={(event) => {
+                    setDraggedAgentId(agent.id);
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", agent.id);
+                  }}
+                  onDragOver={(event) => {
+                    if (!draggedAgentId || draggedAgentId === agent.id) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    const after = event.clientY >= rect.top + rect.height / 2;
+                    setAgentDrop((prev) => prev?.id === agent.id && prev.after === after ? prev : { id: agent.id, after });
+                  }}
+                  onDragLeave={(event) => {
+                    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                    setAgentDrop((prev) => prev?.id === agent.id ? null : prev);
+                  }}
+                  onDrop={(event) => {
+                    if (!draggedAgentId || draggedAgentId === agent.id) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    moveAgent(draggedAgentId, agent.id, event.clientY >= rect.top + rect.height / 2);
+                    setDraggedAgentId(null);
+                    setAgentDrop(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedAgentId(null);
+                    setAgentDrop(null);
+                  }}
+                >
                   <button
                     type="button"
                     role="option"
@@ -1047,6 +1149,7 @@ export function HubAgentSwitcher() {
                     href={`/?agent=${encodeURIComponent(agent.id)}`}
                     target="_blank"
                     rel="noreferrer"
+                    draggable={false}
                     className="hub-switcher-newtab"
                     title="在新标签页打开"
                     onClick={() => setMenuOpen(false)}
