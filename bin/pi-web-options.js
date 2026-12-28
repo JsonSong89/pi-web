@@ -50,6 +50,8 @@ Commands:
   stop [--port <port>]       Stop a running server
   open [--port <port>]       Open a running server in the browser
   update [--check]           Update a global npm install to the latest version
+  host --hub <url> ...       Run as a Hub-connected agent host (loopback pi-web + relay)
+  hub [options]              Run the multi-agent Pi Web Hub gateway server
 
 Options:
   -p, --port <port>          Server port (default: 30141, or PORT)

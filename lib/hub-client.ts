@@ -512,10 +512,16 @@ export async function inspectRemoteAgentCwd(agentId: string, cwd: string): Promi
   return body;
 }
 
+export function buildHostConnectCommand(agentId: string, token: string, origin?: string): string {
+  const baseOrigin = origin ?? (typeof window !== "undefined" ? window.location.origin : "https://your-hub.example.com");
+  const wsUrl = baseOrigin.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+  return `pi-web host --hub ${wsUrl} --name ${agentId} --token ${token}`;
+}
+
 export function buildRelayConnectCommand(agentId: string, token: string, origin?: string): string {
   const baseOrigin = origin ?? (typeof window !== "undefined" ? window.location.origin : "https://your-hub.example.com");
   const wsUrl = baseOrigin.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
-  return `node bin/pi-relay.js --hub ${wsUrl} --name ${agentId} --token ${token} --spawn`;
+  return `pi-relay --hub ${wsUrl} --name ${agentId} --token ${token} --target http://127.0.0.1:30141`;
 }
 
 /** Test seam: reset module state cleanly. */

@@ -9,6 +9,25 @@ if (!isNodeVersionSupported(process.versions.node)) {
   process.exit(1);
 }
 
+// Multi-agent subcommands (`pi-web host ...` / `pi-web hub ...`) delegate before
+// upstream option parsing so upstream CLI options and tests remain unchanged.
+if (process.argv[2] === "host") {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  require("./pi-host").main(process.argv.slice(3)).catch((err) => {
+    console.error(`[pi-web:host] fatal: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  });
+  return;
+}
+if (process.argv[2] === "hub") {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  require("./pi-hub").main(process.argv.slice(3)).catch((err) => {
+    console.error(`[pi-web:hub] fatal: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  });
+  return;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { spawn } = require("child_process");
 // eslint-disable-next-line @typescript-eslint/no-require-imports

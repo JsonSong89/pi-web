@@ -120,10 +120,10 @@ function readVersions(pkgDir) {
   return { piWebVersion, piVersion };
 }
 
-async function main() {
+async function main(argv = process.argv.slice(2)) {
   let opts;
   try {
-    opts = parseArgs(process.argv.slice(2));
+    opts = parseArgs(argv);
   } catch (err) {
     console.error(err.message);
     process.exit(1);
@@ -145,8 +145,15 @@ async function main() {
   const pkgDir = path.join(__dirname, "..");
   const versions = readVersions(pkgDir);
 
-  const { HubRegistry } = await import(pathToFileURL(path.join(pkgDir, "hub", "registry.ts")).href);
-  const { createHubServer } = await import(pathToFileURL(path.join(pkgDir, "hub", "server.ts")).href);
+  const hubBundle = path.join(pkgDir, "hub", "bundle.mjs");
+  let HubRegistry;
+  let createHubServer;
+  if (fs.existsSync(hubBundle)) {
+    ({ HubRegistry, createHubServer } = await import(pathToFileURL(hubBundle).href));
+  } else {
+    ({ HubRegistry } = await import(pathToFileURL(path.join(pkgDir, "hub", "registry.ts")).href));
+    ({ createHubServer } = await import(pathToFileURL(path.join(pkgDir, "hub", "server.ts")).href));
+  }
   const registry = new HubRegistry(opts.config || undefined);
 
   let uiUrl = opts.uiUrl;
@@ -217,7 +224,11 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`[pi-hub] fatal: ${err instanceof Error ? err.message : err}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(`[pi-hub] fatal: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { main };

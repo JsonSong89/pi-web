@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   browseRemoteAgentDirs,
+  buildHostConnectCommand,
   buildRelayConnectCommand,
   createHubAgent,
   createHubSubagent,
@@ -424,6 +425,7 @@ export function HubManageModal({
     }
   };
 
+  const hostCommand = issued ? buildHostConnectCommand(issued.agentId, issued.token) : "";
   const relayCommand = issued ? buildRelayConnectCommand(issued.agentId, issued.token) : "";
   const enabledSubCount = hub.subagents.filter((s) => s.enabled).length;
 
@@ -474,9 +476,20 @@ export function HubManageModal({
                     <button
                       type="button"
                       className="hub-btn hub-btn-sm"
-                      onClick={() => void handleCopy("cmd", relayCommand)}
+                      onClick={() => void handleCopy("host", hostCommand)}
                     >
-                      {copiedKey === "cmd" ? "已复制" : "复制命令"}
+                      {copiedKey === "host" ? "已复制" : "复制 Host 命令"}
+                    </button>
+                  </div>
+                  <pre className="hub-code-block">{hostCommand}</pre>
+                  <div className="hub-token-box-head" style={{ marginTop: 8 }}>
+                    <span className="hub-muted">已有本地 pi-web 时使用轻量中继：</span>
+                    <button
+                      type="button"
+                      className="hub-btn hub-btn-sm"
+                      onClick={() => void handleCopy("relay", relayCommand)}
+                    >
+                      {copiedKey === "relay" ? "已复制" : "复制 Relay 命令"}
                     </button>
                   </div>
                   <pre className="hub-code-block">{relayCommand}</pre>

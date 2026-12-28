@@ -1,0 +1,126 @@
+name: Build and Publish Pi Web & Pi Relay Packages
+
+on:
+  push:
+    branches:
+      - main
+      - feat/pi-web-hub
+    paths:
+      - "app/**"
+      - "bin/**"
+      - "components/**"
+      - "hooks/**"
+      - "hub/**"
+      - "lib/**"
+      - "packaging/pack-artifacts.mjs"
+      - "packaging/pack-artifacts.test.mjs"
+      - "packaging/slim-next.mjs"
+      - "public/**"
+      - "relay/**"
+      - "next.config.ts"
+      - "package.json"
+      - "package-lock.json"
+      - "proxy.ts"
+      - "tsconfig.json"
+      - ".github/workflows/release-packages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build Next.js production bundle
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build
+
+      - name: Pack pi-relay.tgz (0 deps) and pi-web-full.tgz (complete)
+        run: node packaging/pack-artifacts.mjs --out-dir dist
+
+      - name: Run packaging tests
+        run: node --test packaging/pack-artifacts.test.mjs
+
+      - name: Smoke-test clean global installs of both packages
+        run: |
+          set -euo pipefail
+
+          # 1. Pure pi-relay.tgz (zero dependencies!)
+          RELAY_DIR=$(mktemp -d)
+          npm install --prefix "$RELAY_DIR" --omit=dev --no-audit --no-fund "$PWD/dist/pi-relay.tgz"
+          test ! -d "$RELAY_DIR/node_modules/@jsonsong89/pi-relay/node_modules"
+          "$RELAY_DIR/node_modules/.bin/pi-relay" --help
+          rm -rf "$RELAY_DIR"
+
+          # 2. Full pi-web-full.tgz (pi-web / pi-web host / pi-web hub)
+          FULL_DIR=$(mktemp -d)
+          npm install --prefix "$FULL_DIR" --omit=dev --no-audit --no-fund "$PWD/dist/pi-web-full.tgz"
+          "$FULL_DIR/node_modules/.bin/pi-web" version
+          "$FULL_DIR/node_modules/.bin/pi-web" host --help
+          "$FULL_DIR/node_modules/.bin/pi-web" hub --help
+          "$FULL_DIR/node_modules/.bin/pi-hub" --help
+          rm -rf "$FULL_DIR"
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum pi-relay.tgz pi-web-full.tgz > SHA256SUMS.txt
+          ls -lh pi-relay.tgz pi-web-full.tgz SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-web-release-packages
+          path: |
+            dist/pi-relay.tgz
+            dist/pi-web-full.tgz
+            dist/SHA256SUMS.txt
+
+      - name: Publish rolling pi-hub-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="pi-hub-latest"
+          VERSION=$(node -p "require('./package.json').version")
+          SHORT_SHA="${GITHUB_SHA::8}"
+          NOTES="Automated Pi Web Hub & Relay packages (v\`${VERSION}\`, commit \`${SHORT_SHA}\`).
+
+          ### 1. \`pi-relay.tgz\` (~40 KB, 0 dependencies — for hosts that already run \`pi-web\`)
+
+          \`\`\`bash
+          npm i -g https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/pi-relay.tgz
+          pi-relay --hub wss://your-hub.example.com --name my-host --token pihub_xxx --target http://127.0.0.1:30141
+          \`\`\`
+
+          ### 2. \`pi-web-full.tgz\` (complete prebuilt \`pi-web\` — supports \`pi-web\`, \`pi-web host\`, \`pi-web hub\`)
+
+          \`\`\`bash
+          npm i -g --omit=dev https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/pi-web-full.tgz
+          pi-web host --hub wss://your-hub.example.com --name my-server --token pihub_xxx
+          \`\`\`"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/pi-relay.tgz dist/pi-web-full.tgz dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --target "${GITHUB_SHA}" --title "Pi Web Hub & Relay (${VERSION})" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/pi-relay.tgz dist/pi-web-full.tgz dist/SHA256SUMS.txt \
+              --target "${GITHUB_SHA}" \
+              --title "Pi Web Hub & Relay (${VERSION})" \
+              --notes "$NOTES"
+          fi

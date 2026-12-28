@@ -97,7 +97,7 @@ export function HubShell() {
 
         {hub.agents.length === 0 ? (
           <p className="hub-landing-empty">
-            当前尚未接入任何 Pi 节点。点击右上角「接入新节点」创建节点并复制 <code>pi-relay</code> 启动命令即可接入。
+            当前尚未接入任何 Pi 节点。点击右上角「接入新节点」创建节点并复制 <code>pi-web host</code> 或 <code>pi-relay</code> 启动命令即可接入。
           </p>
         ) : (
           <div className="hub-landing-list">

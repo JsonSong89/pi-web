@@ -17,14 +17,14 @@ flowchart LR
         Hub["pi-hub (0.0.0.0:30140)<br/>Web UI + 隧道网关 + 子 Agent 编排"]
     end
 
-    subgraph HostA["主机 A：win-dev (Windows / NAT 后)"]
-        RelayA["pi-relay --spawn"]
+    subgraph HostA["主机 A：win-dev (Windows / 已有 pi-web)"]
+        RelayA["pi-relay --target http://127.0.0.1:30141"]
         RoleA1["子 Agent: pi-web-expert<br/>cwd: D:\\code\\pi-web"]
         RoleA2["子 Agent: ops-helper<br/>cwd: D:\\work\\ops-scripts"]
     end
 
-    subgraph HostB["主机 B：gpu-4090 (Linux 内网)"]
-        RelayB["pi-relay --spawn"]
+    subgraph HostB["主机 B：gpu-4090 (Linux 内网 / Host 模式)"]
+        RelayB["pi-web host --hub wss://..."]
         RoleB1["子 Agent: cuda-bench<br/>cwd: /srv/gpu/bench"]
     end
 
@@ -62,11 +62,12 @@ chmod 600 ~/.pi-hub/hub.env
 
 ### 2. 启动 Hub 服务
 
-Hub 进程本身只提供 Web UI 与隧道中继网关，不内置或绑定本机 Pi Agent（支持直接用 Docker 部署；如果 VPS 宿主机自身也需要作为节点接入，与其他主机一样在宿主机运行 `pi-relay` 接入即可，也可以选择不接入）：
+Hub 进程本身只提供 Web UI 与隧道中继网关，不内置或绑定本机 Pi Agent（支持直接用 Docker 部署；如果 VPS 宿主机自身也需要作为节点接入，与其他主机一样在宿主机运行 `pi-web host` 或 `pi-relay` 接入即可，也可以选择不接入）：
 
 ```bash
 set -a && source ~/.pi-hub/hub.env && set +a
-node bin/pi-hub.js --host 0.0.0.0 --port 30140
+pi-web hub --host 0.0.0.0 --port 30140
+# 或直接：node bin/pi-hub.js --host 0.0.0.0 --port 30140
 ```
 
 ### 3. 使用 PM2 常驻运行（或使用 `compose.hub.yaml` Docker 部署）
@@ -96,54 +97,54 @@ pm2 save
 
 ---
 
-## 二、接入远端 Pi 节点（`pi-relay`）
+## 二、接入远端 Pi 节点（两种产物：Host 模式 / Relay 模式）
+
+发布包拆分为两种定位清晰的产物，按宿主机现状二选一：
+
+1. **`pi-web-full.tgz`（完全体：`pi-web` / `pi-web host` / `pi-web hub`）**：适合**尚未安装 `pi-web` 的服务器**，一条 `pi-web host` 命令自动在 `127.0.0.1` 随机端口拉起本地 `pi-web` 并连上 Hub。
+2. **`pi-relay.tgz`（纯中继：~40 KB，0 第三方依赖）**：适合**已经运行了本地 `pi-web` 的机器**（官方原版 `@agegr/pi-web` 亦可），只做轻量 WebSocket 隧道桥接，无需安装第二份 `pi-web`。
 
 ### 1. 在 Hub 注册节点获取 Token
 
 1. 浏览器访问 `https://hub.example.com` 登录；
 2. 点击引导页的 **「+ 接入新节点」**（或左上角切换器 → **「+ 管理 / 接入节点…」**）；
 3. 输入节点 ID（如 `win-dev`、`mac-mini`、`gpu-4090`），点击 **「新增节点」**；
-4. 复制一次性展示的接入命令（Token 仅以 SHA-256 哈希保存于 Hub，不会再次明文显示）。
+4. 复制一次性展示的 `pi-web host` 或 `pi-relay` 接入命令（Token 仅以 SHA-256 哈希保存于 Hub，不会再次明文显示）。
 
-### 2. 在远端机器启动中继客户端
+### 2. 在目标宿主机安装并启动
 
-#### 方式 A：`--spawn` 一键托管本机 `pi-web`（推荐）
+#### 方式 A：Host 模式（`pi-web host`，适合无本地 `pi-web` 的服务器）
 
 自动在本机回环地址 `127.0.0.1` 的随机端口拉起 `pi-web`（无需开放任何端口），并自动注入 `PI_HUB_URL`、`PI_HUB_AGENT_ID`、`PI_HUB_AGENT_TOKEN` 环境变量，使该节点上的所有会话自动获得 `RemoteAgent` 跨节点委派工具。
 
-**Linux / macOS：**
 ```bash
-cd /path/to/pi-web
-node bin/pi-relay.js \
+# 安装预构建完全体（免本地编译）
+npm i -g --omit=dev https://github.com/JsonSong89/pi-web/releases/download/pi-hub-latest/pi-web-full.tgz
+
+# 启动 Host 模式接入 Hub
+pi-web host \
   --hub wss://hub.example.com \
   --name gpu-4090 \
-  --token "pihub_xxxxxxxxxxxxxxxx" \
-  --spawn
+  --token "pihub_xxxxxxxxxxxxxxxx"
 ```
 
-**Windows (PowerShell)：**
-```powershell
-Set-Location "D:\code\pi-web"
-node bin/pi-relay.js `
-  --hub wss://hub.example.com `
-  --name win-dev `
-  --token "pihub_xxxxxxxxxxxxxxxx" `
-  --spawn
-```
+#### 方式 B：Relay 模式（`pi-relay`，适合本机已有 `pi-web` 的机器，~40 KB 零依赖）
 
-#### 方式 B：`--target` 挂载已有本地 `pi-web`
-
-如果本机已经跑着 `pi-web`（例如 `http://127.0.0.1:30141`）：
+如果本机已经跑着 `pi-web`（例如 `http://127.0.0.1:30141` 或 `http://10.10.10.10:30141`）：
 
 ```bash
-node bin/pi-relay.js \
+# 安装极轻量零依赖中继客户端（~40 KB，0 依赖）
+npm i -g https://github.com/JsonSong89/pi-web/releases/download/pi-hub-latest/pi-relay.tgz
+
+# 桥接已有本地 pi-web 到 Hub
+pi-relay \
   --hub wss://hub.example.com \
-  --name mac-mini \
+  --name win-dev \
   --token "pihub_xxxxxxxxxxxxxxxx" \
   --target http://127.0.0.1:30141
 ```
 
-> 使用 `--target` 模式时，如需让该节点的会话也能调用其他暴露子 Agent，在启动本地 `pi-web` 前手动设置环境变量 `PI_HUB_URL`、`PI_HUB_AGENT_ID`、`PI_HUB_AGENT_TOKEN` 即可。
+> 使用纯 `pi-relay` 桥接**官方原版 `@agegr/pi-web`** 时：远程管理及被作为子 Agent 调用开箱即用；如需让该节点也能主动调用其他暴露子 Agent，可执行一次 `pi-relay install-extension`（将 `pi-hub-remote-agents.ts` 安装到 `~/.pi/agent/extensions/`），并在启动本地 `pi-web` 时配置 `PI_HUB_URL`、`PI_HUB_AGENT_ID`、`PI_HUB_AGENT_TOKEN`。
 
 #### 环境变量等价写法
 
@@ -151,7 +152,10 @@ node bin/pi-relay.js \
 export PI_HUB_URL="wss://hub.example.com"
 export PI_HUB_AGENT_ID="gpu-4090"
 export PI_HUB_AGENT_TOKEN="pihub_xxxxxxxxxxxxxxxx"
-node bin/pi-relay.js --spawn
+pi-web host
+# 或 Relay 模式：
+# export PI_RELAY_TARGET="http://127.0.0.1:30141"
+# pi-relay
 ```
 
 ---
@@ -211,7 +215,7 @@ Hub 将主机节点与暴露的子 Agent 持久化保存在 `~/.pi-hub/agents.js
 
 ### 1. `pi-web` 内置自动加载
 
-通过 `pi-relay --spawn` 启动的节点会自动注册 `pi-hub-remote-agents` 扩展，向模型提供 5 个工具：
+通过 `pi-web host` 启动的节点会自动注册 `pi-hub-remote-agents` 扩展（纯 `pi-relay` 节点可通过 `pi-relay install-extension` 安装），向模型提供 5 个工具：
 
 - `list_remote_agents`：实时列出 Hub 上所有已启用的暴露子 Agent（含主机在线状态、目录、角色描述）
 - `RemoteAgent`：按 `subagent_name` 委派任务，支持前台等待（带流式进度更新）、`run_in_background: true` 后台运行并在完成后自动唤醒父会话、以及 `resume` 续聊同一远端会话
