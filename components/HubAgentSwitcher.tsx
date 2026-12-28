@@ -3,21 +3,30 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   browseRemoteAgentDirs,
+  buildAccessTokenCurlExample,
   buildHostConnectCommand,
   buildRelayConnectCommand,
+  createHubAccessToken,
   createHubAgent,
   createHubSubagent,
+  deleteHubAccessToken,
   deleteHubAgent,
   deleteHubSubagent,
   getHubSnapshot,
   inspectRemoteAgentCwd,
+  isHubAdminUser,
+  listHubAccessTokens,
   listRemoteAgentProjects,
   reorderHubAgents,
+  rotateHubAccessToken,
   rotateHubAgentToken,
   selectHubAgent,
   subscribeHubState,
+  updateHubAccessToken,
   updateHubAgent,
   updateHubSubagent,
+  type HubAccessRole,
+  type HubAccessTokenInfo,
   type HubAgentInfo,
   type HubExposedSubagentInfo,
   type RemoteCwdInspectResult,
@@ -26,7 +35,7 @@ import {
 } from "@/lib/hub-client";
 import { copyText } from "@/lib/clipboard";
 
-export type HubManageTab = "nodes" | "subagents";
+export type HubManageTab = "nodes" | "subagents" | "tokens";
 
 function formatPlatform(platform?: string): string {
   if (!platform) return "";
@@ -190,9 +199,44 @@ export function HubManageModal({
   const [cwdInspect, setCwdInspect] = useState<RemoteCwdInspectResult | null>(null);
   const [inspectingCwd, setInspectingCwd] = useState(false);
 
+  // --- Access tokens tab state ---
+  const [accessTokens, setAccessTokens] = useState<HubAccessTokenInfo[]>([]);
+  const [tokensLoading, setTokensLoading] = useState(false);
+  const [issuedAccessToken, setIssuedAccessToken] = useState<{
+    info: HubAccessTokenInfo;
+    token: string;
+  } | null>(null);
+  const [tokenFormOpen, setTokenFormOpen] = useState(false);
+  const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
+  const [tokName, setTokName] = useState("");
+  const [tokDesc, setTokDesc] = useState("");
+  const [tokRole, setTokRole] = useState<HubAccessRole>("member");
+  const [tokAllAgents, setTokAllAgents] = useState(true);
+  const [tokSelectedAgents, setTokSelectedAgents] = useState<string[]>([]);
+  const [tokExtraAgents, setTokExtraAgents] = useState("");
+  const [tokExpiryPreset, setTokExpiryPreset] = useState<"never" | "7d" | "30d" | "90d" | "custom">("never");
+  const [tokCustomExpiry, setTokCustomExpiry] = useState("");
+
   useEffect(() => {
     if (open) setTab(initialTab);
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open || tab !== "tokens") return;
+    let cancelled = false;
+    setTokensLoading(true);
+    void listHubAccessTokens()
+      .then((list) => {
+        if (!cancelled) setAccessTokens(list);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setTokensLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [open, tab]);
 
   useEffect(() => {
     if (!open) return;
@@ -446,8 +490,166 @@ export function HubManageModal({
     }
   };
 
+  // --- Access tokens handlers ---
+  const refreshAccessTokens = async () => {
+    const list = await listHubAccessTokens();
+    setAccessTokens(list);
+  };
+
+  const openCreateTokenForm = () => {
+    setError(null);
+    setEditingTokenId(null);
+    setTokName("");
+    setTokDesc("");
+    setTokRole("member");
+    setTokAllAgents(false);
+    setTokSelectedAgents(hub.agents.length > 0 ? [hub.agents[0].id] : []);
+    setTokExtraAgents("");
+    setTokExpiryPreset("never");
+    setTokCustomExpiry("");
+    setTokenFormOpen(true);
+  };
+
+  const openEditTokenForm = (tok: HubAccessTokenInfo) => {
+    setError(null);
+    setEditingTokenId(tok.id);
+    setTokName(tok.name);
+    setTokDesc(tok.description);
+    setTokRole(tok.role);
+    const isWildcard = tok.role === "admin" || tok.agents.includes("*");
+    setTokAllAgents(isWildcard);
+    const knownIds = new Set(hub.agents.map((a) => a.id));
+    setTokSelectedAgents(isWildcard ? [] : tok.agents.filter((id) => knownIds.has(id)));
+    setTokExtraAgents(isWildcard ? "" : tok.agents.filter((id) => !knownIds.has(id)).join(", "));
+    if (!tok.expiresAt) {
+      setTokExpiryPreset("never");
+      setTokCustomExpiry("");
+    } else {
+      setTokExpiryPreset("custom");
+      setTokCustomExpiry(tok.expiresAt.slice(0, 10));
+    }
+    setTokenFormOpen(true);
+  };
+
+  const computeTokenAgents = (): string[] => {
+    if (tokRole === "admin" || tokAllAgents) return ["*"];
+    const extras = tokExtraAgents
+      .split(/[\s,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return Array.from(new Set([...tokSelectedAgents, ...extras]));
+  };
+
+  const computeTokenExpiresAt = (): string | null => {
+    if (tokExpiryPreset === "never") return null;
+    if (tokExpiryPreset === "custom") {
+      if (!tokCustomExpiry.trim()) return null;
+      const parsed = new Date(`${tokCustomExpiry.trim()}T23:59:59.999Z`);
+      if (!Number.isFinite(parsed.getTime())) {
+        throw new Error("无效的自定义过期日期");
+      }
+      return parsed.toISOString();
+    }
+    const days = tokExpiryPreset === "7d" ? 7 : tokExpiryPreset === "30d" ? 30 : 90;
+    return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+  };
+
+  const handleSubmitToken = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      const agents = computeTokenAgents();
+      const expiresAt = computeTokenExpiresAt();
+      if (editingTokenId) {
+        await updateHubAccessToken(editingTokenId, {
+          name: tokName,
+          description: tokDesc,
+          role: tokRole,
+          agents,
+          expiresAt,
+        });
+      } else {
+        const created = await createHubAccessToken({
+          name: tokName,
+          description: tokDesc || undefined,
+          role: tokRole,
+          agents,
+          expiresAt,
+        });
+        setIssuedAccessToken({ info: created.accessToken, token: created.token });
+      }
+      await refreshAccessTokens();
+      setTokenFormOpen(false);
+      setEditingTokenId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleToken = async (tok: HubAccessTokenInfo) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await updateHubAccessToken(tok.id, { enabled: !tok.enabled });
+      await refreshAccessTokens();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRotateAccessToken = async (tok: HubAccessTokenInfo) => {
+    if (!window.confirm(`重置访问 Token "${tok.name}"？旧 Token 与已登录浏览器会话将立即失效。`)) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const rotated = await rotateHubAccessToken(tok.id);
+      setIssuedAccessToken({ info: rotated.accessToken, token: rotated.token });
+      await refreshAccessTokens();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAccessToken = async (tok: HubAccessTokenInfo) => {
+    if (!window.confirm(`确认删除访问 Token "${tok.name}"？使用该 Token 的会话将立即退出。`)) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await deleteHubAccessToken(tok.id);
+      if (issuedAccessToken?.info.id === tok.id) setIssuedAccessToken(null);
+      if (editingTokenId === tok.id) {
+        setTokenFormOpen(false);
+        setEditingTokenId(null);
+      }
+      await refreshAccessTokens();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleTokenAgentSelection = (agentId: string) => {
+    setTokSelectedAgents((prev) =>
+      prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId],
+    );
+  };
+
   const hostCommand = issued ? buildHostConnectCommand(issued.agentId, issued.token) : "";
   const relayCommand = issued ? buildRelayConnectCommand(issued.agentId, issued.token) : "";
+  const tokenCurlExample = issuedAccessToken
+    ? buildAccessTokenCurlExample(
+      issuedAccessToken.token,
+      issuedAccessToken.info.agents[0],
+    )
+    : "";
   const enabledSubCount = hub.subagents.filter((s) => s.enabled).length;
 
   return (
@@ -478,6 +680,15 @@ export function HubManageModal({
               onClick={() => { setError(null); setTab("subagents"); }}
             >
               暴露子 Agent ({enabledSubCount}/{hub.subagents.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "tokens"}
+              className={`hub-modal-tab${tab === "tokens" ? " is-active" : ""}`}
+              onClick={() => { setError(null); setTab("tokens"); }}
+            >
+              访问 Token{accessTokens.length > 0 ? ` (${accessTokens.length})` : ""}
             </button>
           </div>
           <button type="button" className="hub-icon-btn" onClick={onClose} aria-label="关闭">
@@ -992,6 +1203,288 @@ export function HubManageModal({
               </div>
             </>
           )}
+
+          {tab === "tokens" && (
+            <>
+              <div className="hub-subagent-toolbar">
+                <p className="hub-subagent-hint">
+                  为不同用户或脚本签发独立访问 Token，可限定授权访问的 Agent（设为 <code>*</code> 表示全部）；停用或删除后对应会话立即失效。
+                </p>
+                {!tokenFormOpen && (
+                  <button
+                    type="button"
+                    className="hub-btn hub-btn-primary hub-btn-sm"
+                    onClick={openCreateTokenForm}
+                  >
+                    + 新建 Token
+                  </button>
+                )}
+              </div>
+
+              {issuedAccessToken && (
+                <div className="hub-token-box">
+                  <div className="hub-token-box-head">
+                    <strong>访问 Token「{issuedAccessToken.info.name}」（明文仅展示一次）</strong>
+                    <button
+                      type="button"
+                      className="hub-btn hub-btn-sm"
+                      onClick={() => void handleCopy("access-tok", issuedAccessToken.token)}
+                    >
+                      {copiedKey === "access-tok" ? "已复制" : "复制 Token"}
+                    </button>
+                  </div>
+                  <pre className="hub-code-block">{issuedAccessToken.token}</pre>
+                  <div className="hub-token-box-head" style={{ marginTop: 8 }}>
+                    <span className="hub-muted">可在 /login 登录页直接粘贴，或用于 API Bearer 鉴权：</span>
+                    <button
+                      type="button"
+                      className="hub-btn hub-btn-sm"
+                      onClick={() => void handleCopy("access-curl", tokenCurlExample)}
+                    >
+                      {copiedKey === "access-curl" ? "已复制" : "复制 curl"}
+                    </button>
+                  </div>
+                  <pre className="hub-code-block">{tokenCurlExample}</pre>
+                </div>
+              )}
+
+              {tokenFormOpen && (
+                <form className="hub-subagent-form" onSubmit={(e) => void handleSubmitToken(e)}>
+                  <div className="hub-subagent-form-head">
+                    <strong>{editingTokenId ? `编辑 Token「${tokName}」` : "新建访问 Token"}</strong>
+                    <button
+                      type="button"
+                      className="hub-btn hub-btn-sm"
+                      onClick={() => { setTokenFormOpen(false); setEditingTokenId(null); }}
+                    >
+                      取消
+                    </button>
+                  </div>
+
+                  <div className="hub-form-row">
+                    <div className="hub-field">
+                      <label className="hub-field-label">名称 *</label>
+                      <input
+                        type="text"
+                        className="hub-input"
+                        placeholder="如 前端协作者 / 运维脚本"
+                        value={tokName}
+                        onChange={(e) => setTokName(e.target.value)}
+                        required
+                        disabled={busy}
+                      />
+                    </div>
+                    <div className="hub-field">
+                      <label className="hub-field-label">角色权限</label>
+                      <select
+                        className="hub-input"
+                        value={tokRole}
+                        onChange={(e) => {
+                          const next = e.target.value === "admin" ? "admin" : "member";
+                          setTokRole(next);
+                          if (next === "admin") setTokAllAgents(true);
+                        }}
+                        disabled={busy}
+                      >
+                        <option value="member">普通访问（仅可使用授权 Agent）</option>
+                        <option value="admin">管理员（全部 Agent + 节点/子 Agent/Token 管理）</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="hub-field">
+                    <label className="hub-field-label">备注（可选）</label>
+                    <input
+                      type="text"
+                      className="hub-input"
+                      placeholder="说明此 Token 的用途或持有人"
+                      value={tokDesc}
+                      onChange={(e) => setTokDesc(e.target.value)}
+                      disabled={busy}
+                    />
+                  </div>
+
+                  <div className="hub-field">
+                    <label className="hub-field-label">授权 Agent 范围</label>
+                    {tokRole === "admin" ? (
+                      <div className="hub-token-scope-note">
+                        管理员角色固定拥有全部 Agent（<code>*</code>）及 Hub 管理权限。
+                      </div>
+                    ) : (
+                      <div className="hub-token-scope-box">
+                        <label className="hub-checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={tokAllAgents}
+                            onChange={(e) => setTokAllAgents(e.target.checked)}
+                            disabled={busy}
+                          />
+                          <span>全部 Agent（<code>*</code>）</span>
+                        </label>
+                        {!tokAllAgents && (
+                          <>
+                            {hub.agents.length > 0 && (
+                              <div className="hub-token-agent-grid">
+                                {hub.agents.map((agent) => (
+                                  <label key={agent.id} className="hub-checkbox-chip">
+                                    <input
+                                      type="checkbox"
+                                      checked={tokSelectedAgents.includes(agent.id)}
+                                      onChange={() => toggleTokenAgentSelection(agent.id)}
+                                      disabled={busy}
+                                    />
+                                    <span>{agent.displayName}</span>
+                                    <code>{agent.id}</code>
+                                  </label>
+                                ))}
+                              </div>
+                            )}
+                            <input
+                              type="text"
+                              className="hub-input"
+                              placeholder="额外 Agent ID（可选，逗号分隔，如 gpu-node, build-box）"
+                              value={tokExtraAgents}
+                              onChange={(e) => setTokExtraAgents(e.target.value)}
+                              disabled={busy}
+                            />
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="hub-form-row">
+                    <div className="hub-field">
+                      <label className="hub-field-label">有效期</label>
+                      <select
+                        className="hub-input"
+                        value={tokExpiryPreset}
+                        onChange={(e) => setTokExpiryPreset(e.target.value as "never" | "7d" | "30d" | "90d" | "custom")}
+                        disabled={busy}
+                      >
+                        <option value="never">永不过期</option>
+                        <option value="7d">7 天</option>
+                        <option value="30d">30 天</option>
+                        <option value="90d">90 天</option>
+                        <option value="custom">自定义日期</option>
+                      </select>
+                    </div>
+                    {tokExpiryPreset === "custom" && (
+                      <div className="hub-field">
+                        <label className="hub-field-label">过期日期 (UTC)</label>
+                        <input
+                          type="date"
+                          className="hub-input"
+                          value={tokCustomExpiry}
+                          onChange={(e) => setTokCustomExpiry(e.target.value)}
+                          required
+                          disabled={busy}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="hub-subagent-form-actions">
+                    <button
+                      type="submit"
+                      className="hub-btn hub-btn-primary"
+                      disabled={busy || !tokName.trim()}
+                    >
+                      {editingTokenId ? "保存修改" : "生成访问 Token"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="hub-agent-list">
+                {tokensLoading && accessTokens.length === 0 ? (
+                  <div className="hub-empty">正在加载访问 Token…</div>
+                ) : accessTokens.length === 0 ? (
+                  <div className="hub-empty">
+                    尚未创建访问 Token（当前仅可使用主密码 <code>PI_WEB_PASSWORD</code> 登录）。点击「+ 新建 Token」即可按 Agent 分配权限。
+                  </div>
+                ) : (
+                  accessTokens.map((tok) => (
+                    <div
+                      key={tok.id}
+                      className={`hub-agent-card${!tok.enabled || tok.expired ? " is-disabled" : ""}`}
+                    >
+                      <div className="hub-agent-card-main">
+                        <div className="hub-agent-card-title">
+                          <span
+                            className={`hub-dot ${
+                              tok.expired
+                                ? "is-warn"
+                                : tok.enabled
+                                  ? "is-online"
+                                  : "is-offline"
+                            }`}
+                          />
+                          <strong>{tok.name}</strong>
+                          <code className="hub-agent-id">{tok.tokenPrefix}</code>
+                          <span className={`hub-badge${tok.role === "admin" ? " is-admin" : ""}`}>
+                            {tok.role === "admin" ? "管理员" : "普通访问"}
+                          </span>
+                          {tok.expired && <span className="hub-badge is-warn">已过期</span>}
+                          {!tok.enabled && <span className="hub-agent-id">已停用</span>}
+                        </div>
+                        <div className="hub-token-scope-pills">
+                          {tok.agents.includes("*") ? (
+                            <span className="hub-host-pill">全部 Agent (*)</span>
+                          ) : tok.agents.length === 0 ? (
+                            <span className="hub-host-pill">无授权 Agent</span>
+                          ) : (
+                            tok.agents.map((id) => (
+                              <span key={id} className="hub-host-pill">@{id}</span>
+                            ))
+                          )}
+                        </div>
+                        {tok.description && <div className="hub-agent-desc">{tok.description}</div>}
+                        <div className="hub-agent-meta">
+                          {tok.expiresAt ? `到期 ${tok.expiresAt.slice(0, 10)}` : "永不过期"}
+                          {tok.lastUsedAt ? ` · 最近使用 ${tok.lastUsedAt.slice(0, 16).replace("T", " ")}` : " · 未使用"}
+                        </div>
+                      </div>
+                      <div className="hub-card-actions">
+                        <button
+                          type="button"
+                          className="hub-btn hub-btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleToggleToken(tok)}
+                        >
+                          {tok.enabled ? "停用" : "启用"}
+                        </button>
+                        <button
+                          type="button"
+                          className="hub-btn hub-btn-sm"
+                          disabled={busy}
+                          onClick={() => openEditTokenForm(tok)}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="hub-btn hub-btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleRotateAccessToken(tok)}
+                        >
+                          重置
+                        </button>
+                        <button
+                          type="button"
+                          className="hub-btn hub-btn-sm hub-btn-danger"
+                          disabled={busy}
+                          onClick={() => void handleDeleteAccessToken(tok)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -1028,6 +1521,7 @@ export function HubAgentSwitcher() {
   // Completely invisible in standalone single-machine Pi Web mode.
   if (hub.status !== "hub") return null;
 
+  const isAdmin = isHubAdminUser(hub);
   const active = hub.agents.find((a) => a.id === hub.activeAgent) ?? null;
   const onlineCount = hub.agents.filter((a) => a.status === "online").length;
   const enabledSubagentsCount = hub.subagents.filter((s) => s.enabled).length;
@@ -1038,6 +1532,7 @@ export function HubAgentSwitcher() {
     && active.meta.piWebVersion !== hub.serverVersion,
   );
   const moveAgent = (sourceId: string, targetId: string, after: boolean) => {
+    if (!isAdmin) return;
     const ids = reorderIds(hub.agents.map((agent) => agent.id), sourceId, targetId, after);
     if (ids) void reorderHubAgents(ids).catch(() => {});
   };
@@ -1067,25 +1562,29 @@ export function HubAgentSwitcher() {
         <span className="hub-switcher-count">{onlineCount}/{hub.agents.length}</span>
         <span className="hub-switcher-caret" aria-hidden="true">▾</span>
       </button>
-      <button
-        type="button"
-        className="hub-switcher-subagents"
-        title={`暴露子 Agent（启用 ${enabledSubagentsCount} / 共 ${hub.subagents.length}）`}
-        aria-label={`暴露子 Agent（启用 ${enabledSubagentsCount} / 共 ${hub.subagents.length}）`}
-        onClick={() => {
-          setMenuOpen(false);
-          setManageTab("subagents");
-          setManageOpen(true);
-        }}
-      >
-        <span aria-hidden="true">✦</span>
-        <span>{enabledSubagentsCount}/{hub.subagents.length}</span>
-      </button>
+      {isAdmin && (
+        <button
+          type="button"
+          className="hub-switcher-subagents"
+          title={`暴露子 Agent（启用 ${enabledSubagentsCount} / 共 ${hub.subagents.length}）`}
+          aria-label={`暴露子 Agent（启用 ${enabledSubagentsCount} / 共 ${hub.subagents.length}）`}
+          onClick={() => {
+            setMenuOpen(false);
+            setManageTab("subagents");
+            setManageOpen(true);
+          }}
+        >
+          <span aria-hidden="true">✦</span>
+          <span>{enabledSubagentsCount}/{hub.subagents.length}</span>
+        </button>
+      )}
 
       {menuOpen && (
         <div className="hub-switcher-menu" role="listbox" aria-label="已接入的 Pi Agent">
           {hub.agents.length === 0 ? (
-            <div className="hub-switcher-empty">暂无已注册节点</div>
+            <div className="hub-switcher-empty">
+              {isAdmin ? "暂无已注册节点" : "暂无已授权节点"}
+            </div>
           ) : (
             hub.agents.map((agent) => {
               const isSelected = agent.id === hub.activeAgent;
@@ -1093,14 +1592,15 @@ export function HubAgentSwitcher() {
                 <div
                   key={agent.id}
                   className={`hub-switcher-item${isSelected ? " is-selected" : ""}${draggedAgentId === agent.id ? " is-dragging" : ""}${agentDrop?.id === agent.id ? (agentDrop.after ? " is-drop-after" : " is-drop-before") : ""}`}
-                  draggable
+                  draggable={isAdmin}
                   onDragStart={(event) => {
+                    if (!isAdmin) return;
                     setDraggedAgentId(agent.id);
                     event.dataTransfer.effectAllowed = "move";
                     event.dataTransfer.setData("text/plain", agent.id);
                   }}
                   onDragOver={(event) => {
-                    if (!draggedAgentId || draggedAgentId === agent.id) return;
+                    if (!isAdmin || !draggedAgentId || draggedAgentId === agent.id) return;
                     event.preventDefault();
                     event.dataTransfer.dropEffect = "move";
                     const rect = event.currentTarget.getBoundingClientRect();
@@ -1112,7 +1612,7 @@ export function HubAgentSwitcher() {
                     setAgentDrop((prev) => prev?.id === agent.id ? null : prev);
                   }}
                   onDrop={(event) => {
-                    if (!draggedAgentId || draggedAgentId === agent.id) return;
+                    if (!isAdmin || !draggedAgentId || draggedAgentId === agent.id) return;
                     event.preventDefault();
                     event.stopPropagation();
                     const rect = event.currentTarget.getBoundingClientRect();
@@ -1160,23 +1660,33 @@ export function HubAgentSwitcher() {
               );
             })
           )}
-          <div className="hub-switcher-footer">
-            <button
-              type="button"
-              className="hub-switcher-manage-btn"
-              onClick={() => {
-                setMenuOpen(false);
-                setManageTab("nodes");
-                setManageOpen(true);
-              }}
-            >
-              + 管理 / 接入节点…
-            </button>
-          </div>
+          {isAdmin ? (
+            <div className="hub-switcher-footer">
+              <button
+                type="button"
+                className="hub-switcher-manage-btn"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setManageTab("nodes");
+                  setManageOpen(true);
+                }}
+              >
+                + 管理 / 接入节点…
+              </button>
+            </div>
+          ) : hub.auth?.name ? (
+            <div className="hub-switcher-footer">
+              <div className="hub-switcher-token-note">
+                当前凭据：{hub.auth.name}
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
 
-      <HubManageModal open={manageOpen} initialTab={manageTab} onClose={() => setManageOpen(false)} />
+      {isAdmin && (
+        <HubManageModal open={manageOpen} initialTab={manageTab} onClose={() => setManageOpen(false)} />
+      )}
     </div>
   );
 }

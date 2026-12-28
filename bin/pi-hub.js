@@ -173,13 +173,18 @@ async function main(argv = process.argv.slice(2)) {
       if (!preparePreviewSecrets(nextDir)) process.exit(1);
     }
 
+    const uiEnv = {
+      ...process.env,
+      PI_WEB_HOSTNAME: opts.host,
+      PI_HUB_INTERNAL_UI: "1",
+    };
+    // Hub Gateway owns all browser/token authentication in front of the loopback UI.
+    delete uiEnv.PI_WEB_PASSWORD;
+
     console.info(`[pi-hub] starting internal Next.js UI (${nextCmd}) on ${uiUrl}...`);
     uiChild = spawn(process.execPath, [nextBin, nextCmd, "-H", "127.0.0.1", "-p", String(uiPort)], {
       cwd: pkgDir,
-      env: {
-        ...process.env,
-        PI_WEB_HOSTNAME: opts.host,
-      },
+      env: uiEnv,
       stdio: "inherit",
       windowsHide: true,
     });

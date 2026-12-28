@@ -4,6 +4,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   getHubSnapshot,
   initHubClient,
+  isHubAdminUser,
   selectHubAgent,
   subscribeHubState,
 } from "@/lib/hub-client";
@@ -32,12 +33,15 @@ export function HubShell() {
   const activeInfo = hub.status === "hub" && hub.activeAgent
     ? hub.agents.find((a) => a.id === hub.activeAgent) ?? null
     : null;
+  const isAdmin = isHubAdminUser(hub);
 
   useEffect(() => {
     if (hub.status === "hub" && activeInfo?.status === "online") {
       setMountedAgent(activeInfo.id);
+    } else if (hub.status === "hub" && !activeInfo) {
+      setMountedAgent(null);
     }
-  }, [hub.status, activeInfo?.id, activeInfo?.status]);
+  }, [hub.status, activeInfo]);
 
   if (hub.status === "probing") {
     return null;
@@ -51,7 +55,8 @@ export function HubShell() {
   // keep the workspace visible with a non-intrusive offline banner so drafts stay intact.
   const canRenderWorkspace = Boolean(
     hub.activeAgent
-    && (activeInfo?.status === "online" || mountedAgent === hub.activeAgent),
+    && activeInfo
+    && (activeInfo.status === "online" || mountedAgent === hub.activeAgent),
   );
 
   if (canRenderWorkspace && hub.activeAgent) {
@@ -63,13 +68,15 @@ export function HubShell() {
             <span>
               节点 <strong>{activeInfo?.displayName ?? hub.activeAgent}</strong> 当前已离线，等待重新连接…
             </span>
-            <button type="button" className="hub-btn hub-btn-sm" onClick={() => setManageOpen(true)}>
-              节点管理
-            </button>
+            {isAdmin && (
+              <button type="button" className="hub-btn hub-btn-sm" onClick={() => setManageOpen(true)}>
+                节点管理
+              </button>
+            )}
           </div>
         )}
         <AppShell key={`hub:${hub.activeAgent}`} />
-        <HubManageModal open={manageOpen} onClose={() => setManageOpen(false)} />
+        {isAdmin && <HubManageModal open={manageOpen} onClose={() => setManageOpen(false)} />}
       </>
     );
   }
@@ -79,14 +86,18 @@ export function HubShell() {
       <div className="hub-landing-card">
         <div className="hub-landing-head">
           <h1>Pi Web Hub</h1>
-          <button type="button" className="hub-btn hub-btn-primary" onClick={() => setManageOpen(true)}>
-            + 接入新节点
-          </button>
+          {isAdmin && (
+            <button type="button" className="hub-btn hub-btn-primary" onClick={() => setManageOpen(true)}>
+              + 接入新节点
+            </button>
+          )}
         </div>
 
         {hub.activeAgent && !activeInfo && (
           <div className="hub-alert is-error">
-            节点 <code>{hub.activeAgent}</code> 未在 Hub 中注册。
+            {isAdmin
+              ? <>节点 <code>{hub.activeAgent}</code> 未在 Hub 中注册。</>
+              : <>当前访问凭据无权访问节点 <code>{hub.activeAgent}</code>，或该节点未注册。</>}
           </div>
         )}
         {activeInfo && activeInfo.status === "offline" && (
@@ -97,7 +108,9 @@ export function HubShell() {
 
         {hub.agents.length === 0 ? (
           <p className="hub-landing-empty">
-            当前尚未接入任何 Pi 节点。点击右上角「接入新节点」创建节点并复制 <code>pi-web host</code> 或 <code>pi-relay</code> 启动命令即可接入。
+            {isAdmin
+              ? <>当前尚未接入任何 Pi 节点。点击右上角「接入新节点」创建节点并复制 <code>pi-web host</code> 或 <code>pi-relay</code> 启动命令即可接入。</>
+              : <>当前访问 Token 尚未授权任何可用节点，请联系管理员在 Hub 中调整授权范围。</>}
           </p>
         ) : (
           <div className="hub-landing-list">
@@ -128,7 +141,7 @@ export function HubShell() {
         )}
       </div>
 
-      <HubManageModal open={manageOpen} onClose={() => setManageOpen(false)} />
+      {isAdmin && <HubManageModal open={manageOpen} onClose={() => setManageOpen(false)} />}
     </main>
   );
 }

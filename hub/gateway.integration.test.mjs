@@ -270,3 +270,200 @@ test("Hub routes multi-agent HTTP, SSE abort, streaming upload, HTML preview, an
   }
   assert.equal(nodeA.wasSseAborted(), true);
 });
+
+test("Hub enforces multi-token per-agent authorization, admin boundaries, login cookies, and live SSE revocation", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "pi-hub-rbac-"));
+  const masterPassword = "super-admin-password";
+
+  const uiServer = createMockUiServer();
+  const nodeA = createMockNode("mac-mini");
+  const nodeB = createMockNode("gpu-4090");
+
+  const uiPort = await listen(uiServer);
+  const portA = await listen(nodeA.server);
+  const portB = await listen(nodeB.server);
+
+  const registry = new HubRegistry(path.join(tmpDir, "agents.json"));
+  const { token: relayTokenA } = registry.createAgent({ id: "mac-mini", displayName: "Mac Mini" });
+  const { token: relayTokenB } = registry.createAgent({ id: "gpu-4090", displayName: "GPU 4090" });
+
+  const hub = createHubServer({
+    uiTargetUrl: `http://127.0.0.1:${uiPort}`,
+    registry,
+    password: masterPassword,
+    serverVersion: "0.26.4",
+    heartbeatIntervalMs: 5_000,
+    heartbeatTimeoutMs: 15_000,
+  });
+  const hubPort = await listen(hub.server);
+  const hubBase = `http://127.0.0.1:${hubPort}`;
+
+  const relayA = new RelayClient({
+    hubUrl: `ws://127.0.0.1:${hubPort}`,
+    agentId: "mac-mini",
+    token: relayTokenA,
+    targetUrl: `http://127.0.0.1:${portA}`,
+    reconnect: false,
+  });
+  const relayB = new RelayClient({
+    hubUrl: `ws://127.0.0.1:${hubPort}`,
+    agentId: "gpu-4090",
+    token: relayTokenB,
+    targetUrl: `http://127.0.0.1:${portB}`,
+    reconnect: false,
+  });
+
+  t.after(async () => {
+    await relayA.stop();
+    await relayB.stop();
+    await hub.close();
+    await new Promise((r) => uiServer.close(r));
+    await new Promise((r) => nodeA.server.close(r));
+    await new Promise((r) => nodeB.server.close(r));
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  relayA.start();
+  relayB.start();
+  await Promise.all([relayA.waitUntilConnected(5_000), relayB.waitUntilConnected(5_000)]);
+
+  // 1. Unauthenticated GET / redirects to /login.
+  const unauthRoot = await fetch(`${hubBase}/`, { redirect: "manual" });
+  assert.equal(unauthRoot.status, 302);
+  assert.equal(unauthRoot.headers.get("location"), "/login");
+
+  // 2. Admin logs in via POST /api/web-auth with PI_WEB_PASSWORD.
+  const adminLogin = await fetch(`${hubBase}/api/web-auth`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: masterPassword }),
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminCookies = adminLogin.headers.getSetCookie();
+  const adminSessionPair = adminCookies.find((c) => c.startsWith(`${PI_WEB_SESSION_COOKIE}=`))?.split(";")[0];
+  assert.ok(adminSessionPair);
+
+  // 3. Admin creates scoped member token (mac-mini only), wildcard member token (*), and admin token via /_hub/api/tokens.
+  const createScopedRes = await fetch(`${hubBase}/_hub/api/tokens`, {
+    method: "POST",
+    headers: { Cookie: adminSessionPair, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Mac Only", role: "member", agents: ["mac-mini"] }),
+  });
+  assert.equal(createScopedRes.status, 201);
+  const { accessToken: scopedInfo, token: scopedSecret } = await createScopedRes.json();
+
+  const createWildRes = await fetch(`${hubBase}/_hub/api/tokens`, {
+    method: "POST",
+    headers: { Cookie: adminSessionPair, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "All Member", role: "member", agents: ["*"] }),
+  });
+  assert.equal(createWildRes.status, 201);
+  const { token: wildSecret } = await createWildRes.json();
+
+  const createAdminTokRes = await fetch(`${hubBase}/_hub/api/tokens`, {
+    method: "POST",
+    headers: { Cookie: adminSessionPair, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Co-Admin", role: "admin", agents: ["*"] }),
+  });
+  assert.equal(createAdminTokRes.status, 201);
+  const { token: adminTokSecret } = await createAdminTokRes.json();
+
+  // 4. Scoped member logs in via the SAME POST /api/web-auth endpoint!
+  const scopedLogin = await fetch(`${hubBase}/api/web-auth`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: scopedSecret }),
+  });
+  assert.equal(scopedLogin.status, 200);
+  const scopedCookiePair = scopedLogin.headers.getSetCookie()
+    .find((c) => c.startsWith(`${PI_WEB_SESSION_COOKIE}=`))
+    ?.split(";")[0];
+  assert.ok(scopedCookiePair);
+
+  // Scoped member can view `/` (200) and `GET /_hub/api/agents` ONLY returns `mac-mini`.
+  const scopedRoot = await fetch(`${hubBase}/`, { headers: { Cookie: scopedCookiePair }, redirect: "manual" });
+  assert.equal(scopedRoot.status, 200);
+
+  const scopedAgentsRes = await fetch(`${hubBase}/_hub/api/agents`, { headers: { Cookie: scopedCookiePair } });
+  assert.equal(scopedAgentsRes.status, 200);
+  const scopedAgentsBody = await scopedAgentsRes.json();
+  assert.equal(scopedAgentsBody.auth.role, "member");
+  assert.deepEqual(scopedAgentsBody.agents.map((a) => a.id), ["mac-mini"]);
+  assert.deepEqual(scopedAgentsBody.subagents, []);
+
+  // Scoped member can reach mac-mini (200) but is blocked from gpu-4090 (403 hub_agent_forbidden).
+  const allowA = await fetch(`${hubBase}/api/whoami`, {
+    headers: { Cookie: scopedCookiePair, "X-Pi-Agent": "mac-mini" },
+  });
+  assert.equal(allowA.status, 200);
+  assert.equal((await allowA.json()).node, "mac-mini");
+
+  const denyB = await fetch(`${hubBase}/api/whoami`, {
+    headers: { Cookie: scopedCookiePair, "X-Pi-Agent": "gpu-4090" },
+  });
+  assert.equal(denyB.status, 403);
+  assert.equal((await denyB.json()).code, "hub_agent_forbidden");
+
+  // Scoped member is blocked from all admin endpoints (nodes, subagents, tokens).
+  for (const [method, endpoint] of [
+    ["POST", "/_hub/api/agents"],
+    ["GET", "/_hub/api/subagents"],
+    ["GET", "/_hub/api/tokens"],
+  ]) {
+    const res = await fetch(`${hubBase}${endpoint}`, {
+      method,
+      headers: { Cookie: scopedCookiePair, "Content-Type": "application/json" },
+      ...(method === "POST" ? { body: JSON.stringify({ id: "x" }) } : {}),
+    });
+    assert.equal(res.status, 403, `${method} ${endpoint} should be 403 for member`);
+  }
+
+  // 5. Wildcard member (*) via Bearer token can access BOTH agents, still 403 on admin endpoints.
+  const wildA = await fetch(`${hubBase}/api/whoami`, {
+    headers: { Authorization: `Bearer ${wildSecret}`, "X-Pi-Agent": "mac-mini" },
+  });
+  const wildB = await fetch(`${hubBase}/api/whoami`, {
+    headers: { Authorization: `Bearer ${wildSecret}`, "X-Pi-Agent": "gpu-4090" },
+  });
+  assert.equal(wildA.status, 200);
+  assert.equal(wildB.status, 200);
+  const wildAdminDeny = await fetch(`${hubBase}/_hub/api/tokens`, {
+    headers: { Authorization: `Bearer ${wildSecret}` },
+  });
+  assert.equal(wildAdminDeny.status, 403);
+
+  // 6. Admin token via Bearer CAN manage tokens.
+  const adminTokList = await fetch(`${hubBase}/_hub/api/tokens`, {
+    headers: { Authorization: `Bearer ${adminTokSecret}` },
+  });
+  assert.equal(adminTokList.status, 200);
+  assert.equal((await adminTokList.json()).tokens.length, 3);
+
+  // 7. Live SSE revocation: open /_hub/api/events for scoped member, then disable token -> receives auth_revoked & closes!
+  const sseRes = await fetch(`${hubBase}/_hub/api/events`, {
+    headers: { Cookie: scopedCookiePair },
+  });
+  assert.equal(sseRes.status, 200);
+  const sseReader = sseRes.body.getReader();
+  const initialChunk = new TextDecoder().decode((await sseReader.read()).value);
+  assert.match(initialChunk, /"mac-mini"/);
+  assert.doesNotMatch(initialChunk, /"gpu-4090"/);
+
+  // Disable scoped token as admin.
+  const disableRes = await fetch(`${hubBase}/_hub/api/tokens/${scopedInfo.id}`, {
+    method: "PATCH",
+    headers: { Cookie: adminSessionPair, "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(disableRes.status, 200);
+
+  const revokeChunk = new TextDecoder().decode((await sseReader.read()).value ?? new Uint8Array());
+  assert.match(revokeChunk, /"auth_revoked"/);
+  await sseReader.cancel().catch(() => {});
+
+  // Subsequent API request with disabled token's cookie immediately fails with 401.
+  const afterRevoke = await fetch(`${hubBase}/api/whoami`, {
+    headers: { Cookie: scopedCookiePair, "X-Pi-Agent": "mac-mini" },
+  });
+  assert.equal(afterRevoke.status, 401);
+});

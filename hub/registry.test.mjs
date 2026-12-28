@@ -116,3 +116,63 @@ test("HubRegistry persists manual agent order and appends new agents", (t) => {
   assert.throws(() => reloaded.reorderAgents(["gamma", "gamma", "beta", "alpha", "delta"]), /every existing agent/);
   assert.throws(() => reloaded.reorderAgents(["gamma", "beta", "alpha", "missing"]), /every existing agent/);
 });
+
+test("HubRegistry persists hashed access tokens, reloads v2 files, and prunes deleted agents", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pi-hub-tokens-"));
+  const file = path.join(dir, "agents.json");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const reg = new HubRegistry(file);
+  reg.createAgent({ id: "ali-m", displayName: "ali-m" });
+  reg.createAgent({ id: "win-local", displayName: "Windows Local" });
+
+  const scoped = reg.createAccessToken({
+    name: "Frontend Dev",
+    description: "Only ali-m",
+    role: "member",
+    agents: ["ali-m", "win-local"],
+  });
+  const wildcard = reg.createAccessToken({
+    name: "Ops Viewer",
+    role: "member",
+    agents: ["*"],
+  });
+  const admin = reg.createAccessToken({
+    name: "Admin Backup",
+    role: "admin",
+    agents: ["ali-m"],
+  });
+
+  assert.match(scoped.token, /^pihub_tok_/);
+  assert.deepEqual(scoped.accessToken.agents, ["ali-m", "win-local"]);
+  assert.deepEqual(wildcard.accessToken.agents, ["*"]);
+  assert.deepEqual(admin.accessToken.agents, ["*"]);
+
+  // Plaintext token must never be written to disk.
+  const rawDisk = readFileSync(file, "utf8");
+  assert.equal(rawDisk.includes(scoped.token), false);
+  assert.equal(rawDisk.includes(wildcard.token), false);
+
+  const secretBeforeReload = reg.getSessionSecret();
+  const reloaded = new HubRegistry(file);
+  assert.equal(reloaded.getSessionSecret(), secretBeforeReload);
+  assert.equal(reloaded.verifyAccessToken(scoped.token)?.id, scoped.accessToken.id);
+  assert.equal(reloaded.verifyAccessToken("pihub_tok_invalid"), null);
+
+  // Deleting an agent prunes it from scoped tokens without affecting wildcard tokens.
+  reloaded.deleteAgent("win-local");
+  assert.deepEqual(reloaded.getPublicAccessToken(scoped.accessToken.id)?.agents, ["ali-m"]);
+  assert.deepEqual(reloaded.getPublicAccessToken(wildcard.accessToken.id)?.agents, ["*"]);
+
+  // Deleting the last authorized agent leaves [] (NOT "*").
+  reloaded.deleteAgent("ali-m");
+  assert.deepEqual(reloaded.getPublicAccessToken(scoped.accessToken.id)?.agents, []);
+
+  // Rotate & delete access token.
+  const rotated = reloaded.rotateAccessToken(scoped.accessToken.id);
+  assert.ok(rotated);
+  assert.equal(reloaded.verifyAccessToken(scoped.token), null);
+  assert.equal(reloaded.verifyAccessToken(rotated.token)?.id, scoped.accessToken.id);
+  assert.equal(reloaded.deleteAccessToken(scoped.accessToken.id), true);
+  assert.equal(reloaded.verifyAccessToken(rotated.token), null);
+});

@@ -2,19 +2,29 @@ import http from "node:http";
 import https from "node:https";
 import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
-import {
-  isValidBasicAuthorization,
-  isValidWebSessionToken,
-  isWebPasswordEnabled,
-  PI_WEB_SESSION_COOKIE,
-} from "../lib/web-auth.ts";
+import { createAuthThrottleState, retryAfterSeconds } from "../lib/auth-throttle.ts";
+import { PI_WEB_SESSION_COOKIE } from "../lib/web-auth.ts";
 import { isValidAgentId, normalizeAgentId, sanitizeHeaders } from "../relay/protocol.ts";
+import {
+  authenticateHubLogin,
+  canAccessHubAgent,
+  filterAgentsForPrincipal,
+  filterSubagentsForPrincipal,
+  formatClearCookie,
+  formatSessionSetCookie,
+  isHubAdmin,
+  isHubAuthEnabled,
+  isSecureHttpRequest,
+  resolveHubPrincipal,
+  toPublicAuthInfo,
+  type HubAuthPrincipal,
+} from "./auth.ts";
 import {
   DelegationError,
   HubDelegationManager,
   TERMINAL_DELEGATION_STATUSES,
 } from "./delegation.ts";
-import { HubRegistry, type HubToolPreset } from "./registry.ts";
+import { HubRegistry, type HubAccessRole, type HubToolPreset } from "./registry.ts";
 import { HubTunnelSession } from "./tunnel.ts";
 
 export const HUB_AGENT_COOKIE = "pi_hub_agent";
@@ -58,7 +68,12 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return result;
 }
 
-function writeJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+function writeJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string | string[]>,
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -95,11 +110,14 @@ function extractBearerToken(authorization: string | undefined): string | null {
   return match ? match[1] : null;
 }
 
-function isHubLocalPath(pathname: string): boolean {
+function isHubLocalStaticOrUiPath(pathname: string): boolean {
   if (!pathname.startsWith("/api/") && pathname !== "/api") return true;
-  if (pathname === "/api/web-auth") return true;
   if (pathname === "/api/push" || pathname.startsWith("/api/push/")) return true;
   return false;
+}
+
+function isHubPageRoute(pathname: string): boolean {
+  return pathname === "/" || pathname === "/login";
 }
 
 function isHtmlPreviewPath(pathname: string): string | null {
@@ -129,13 +147,9 @@ function agentFromReferer(referer: string | undefined): string | null {
   }
 }
 
-function isBrowserAuthenticated(req: http.IncomingMessage, password: string | undefined): boolean {
-  if (!isWebPasswordEnabled(password)) return true;
-  const cookies = parseCookies(req.headers.cookie);
-  if (isValidWebSessionToken(cookies[PI_WEB_SESSION_COOKIE], password)) return true;
-  const auth = req.headers.authorization;
-  if (auth && isValidBasicAuthorization(auth, password)) return true;
-  return false;
+interface HubSseClient {
+  res: http.ServerResponse;
+  resolveCurrentPrincipal: () => HubAuthPrincipal | null;
 }
 
 function proxyHttpDirect(req: http.IncomingMessage, res: http.ServerResponse, target: URL): void {
@@ -204,9 +218,64 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
   const delegations = new HubDelegationManager(registry);
   const password = options.password !== undefined ? options.password : process.env.PI_WEB_PASSWORD;
   const serverVersion = options.serverVersion ?? "0.0.0";
+  const throttleState = createAuthThrottleState();
 
   const htmlPreviewTokens = new Map<string, { agentId: string; expiresAt: number }>();
-  const sseClients = new Set<http.ServerResponse>();
+  const sseClients = new Set<HubSseClient>();
+
+  const requireAuthenticatedPrincipal = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): HubAuthPrincipal | null => {
+    const resolved = resolveHubPrincipal(req, { password, registry, throttleState });
+    if (resolved.status === "throttled") {
+      writeJson(
+        res,
+        429,
+        { error: "Too many failed attempts", retryAfterMs: resolved.retryAfterMs },
+        { "Retry-After": String(retryAfterSeconds(resolved.retryAfterMs)) },
+      );
+      return null;
+    }
+    if (resolved.status !== "authenticated") {
+      writeJson(res, 401, { error: "Authentication required", code: SIGNED_OUT_CODE });
+      return null;
+    }
+    return resolved.principal;
+  };
+
+  const requireAdminPrincipal = (
+    principal: HubAuthPrincipal,
+    res: http.ServerResponse,
+  ): boolean => {
+    if (isHubAdmin(principal)) return true;
+    writeJson(res, 403, { error: "Admin permission required", code: "hub_admin_required" });
+    return false;
+  };
+
+  const makeLivePrincipalResolver = (initial: HubAuthPrincipal): (() => HubAuthPrincipal | null) => {
+    if (initial.kind === "open") {
+      return () => (isHubAuthEnabled(password, registry) ? null : initial);
+    }
+    if (initial.kind === "password") {
+      return () => initial;
+    }
+    const originalRecord = registry.getAccessTokenRecord(initial.tokenId);
+    const originalHash = originalRecord?.tokenHash;
+    return () => {
+      const current = registry.getAccessTokenRecord(initial.tokenId);
+      if (!current || !current.enabled) return null;
+      if (originalHash && current.tokenHash !== originalHash) return null;
+      if (current.expiresAt && Date.parse(current.expiresAt) <= Date.now()) return null;
+      return {
+        kind: "token",
+        tokenId: current.id,
+        name: current.name,
+        role: current.role,
+        agents: [...current.agents],
+      };
+    };
+  };
 
   const recordHtmlPreviewToken = (token: string, agentId: string) => {
     const now = Date.now();
@@ -234,18 +303,30 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
 
   const broadcastState = () => {
     if (sseClients.size === 0) return;
-    const payload = `data: ${JSON.stringify({
-      type: "agents",
-      agents: registry.listPublicAgents(),
-      subagents: registry.listPublicSubagents(),
-    })}\n\n`;
+    const allAgents = registry.listPublicAgents();
+    const allSubagents = registry.listPublicSubagents();
     for (const client of Array.from(sseClients)) {
-      if (client.destroyed || client.writableEnded) {
+      if (client.res.destroyed || client.res.writableEnded) {
         sseClients.delete(client);
         continue;
       }
+      const currentPrincipal = client.resolveCurrentPrincipal();
+      if (!currentPrincipal) {
+        try {
+          client.res.write(`data: ${JSON.stringify({ type: "auth_revoked" })}\n\n`);
+          client.res.end();
+        } catch { /* ignore */ }
+        sseClients.delete(client);
+        continue;
+      }
+      const payload = `data: ${JSON.stringify({
+        type: "agents",
+        agents: filterAgentsForPrincipal(allAgents, currentPrincipal),
+        subagents: filterSubagentsForPrincipal(allSubagents, currentPrincipal),
+        auth: toPublicAuthInfo(currentPrincipal),
+      })}\n\n`;
       try {
-        client.write(payload);
+        client.res.write(payload);
       } catch {
         sseClients.delete(client);
       }
@@ -277,9 +358,16 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
     const method = req.method ?? "GET";
     const callerAgentId = authenticateAgentRequest(req);
 
-    if (!callerAgentId && method === "GET" && pathname === "/_hub/api/delegations" && isBrowserAuthenticated(req, password)) {
-      writeJson(res, 200, { runs: delegations.listRuns() });
-      return;
+    if (!callerAgentId && method === "GET" && pathname === "/_hub/api/delegations") {
+      const resolved = resolveHubPrincipal(req, { password, registry, throttleState });
+      if (resolved.status === "authenticated" && isHubAdmin(resolved.principal)) {
+        writeJson(res, 200, { runs: delegations.listRuns() });
+        return;
+      }
+      if (resolved.status === "authenticated") {
+        writeJson(res, 403, { error: "Admin permission required", code: "hub_admin_required" });
+        return;
+      }
     }
 
     if (!callerAgentId) {
@@ -433,20 +521,116 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
     }
   };
 
+  const handleWebAuthApi = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const secure = isSecureHttpRequest(req);
+
+    if (method === "GET") {
+      const enabled = isHubAuthEnabled(password, registry);
+      const resolved = resolveHubPrincipal(req, { password, registry, throttleState });
+      if (resolved.status === "throttled") {
+        writeJson(
+          res,
+          429,
+          { error: "Too many failed attempts", retryAfterMs: resolved.retryAfterMs },
+          { "Retry-After": String(retryAfterSeconds(resolved.retryAfterMs)) },
+        );
+        return;
+      }
+      const authenticated = resolved.status === "authenticated";
+      writeJson(res, 200, {
+        enabled,
+        authenticated,
+        ...(authenticated ? { auth: toPublicAuthInfo(resolved.principal) } : {}),
+      });
+      return;
+    }
+
+    if (method === "POST") {
+      const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+      if (!contentType.includes("application/json")) {
+        writeJson(res, 415, { error: "Content-Type must be application/json" });
+        return;
+      }
+      if (!isHubAuthEnabled(password, registry)) {
+        writeJson(res, 404, { error: "Password authentication is disabled" });
+        return;
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        writeJson(res, 400, { error: "Invalid JSON body" });
+        return;
+      }
+
+      const secret = typeof body.password === "string"
+        ? body.password
+        : typeof body.token === "string"
+          ? body.token
+          : "";
+
+      const login = authenticateHubLogin(secret, { password, registry, throttleState });
+      if (!login.ok) {
+        const message = login.status === 429 ? "Too many failed attempts" : "Invalid password";
+        writeJson(
+          res,
+          login.status,
+          { error: message, retryAfterMs: login.retryAfterMs },
+          { "Retry-After": String(retryAfterSeconds(login.retryAfterMs)) },
+        );
+        return;
+      }
+
+      writeJson(
+        res,
+        200,
+        { ok: true, auth: toPublicAuthInfo(login.principal) },
+        {
+          "Set-Cookie": [
+            formatSessionSetCookie(login.sessionCookie, secure),
+            formatClearCookie(HUB_AGENT_COOKIE, secure),
+          ],
+        },
+      );
+      return;
+    }
+
+    if (method === "DELETE") {
+      writeJson(
+        res,
+        200,
+        { ok: true },
+        {
+          "Set-Cookie": [
+            formatClearCookie(PI_WEB_SESSION_COOKIE, secure, true),
+            formatClearCookie(HUB_AGENT_COOKIE, secure),
+          ],
+        },
+      );
+      return;
+    }
+
+    writeJson(res, 405, { error: "Method not allowed" }, { Allow: "GET, POST, DELETE" });
+  };
+
   const handleHubApi = async (req: http.IncomingMessage, res: http.ServerResponse, pathname: string, rawUrl: string) => {
     if (pathname === "/_hub/api/delegations" || pathname.startsWith("/_hub/api/delegations/")) {
       await handleDelegationApi(req, res, pathname, rawUrl);
       return;
     }
 
-    if (!isBrowserAuthenticated(req, password)) {
-      writeJson(res, 401, { error: "Authentication required", code: SIGNED_OUT_CODE });
-      return;
-    }
+    const principal = requireAuthenticatedPrincipal(req, res);
+    if (!principal) return;
 
     const method = req.method ?? "GET";
 
     if (method === "GET" && pathname === "/_hub/api/events") {
+      const sseClient: HubSseClient = {
+        res,
+        resolveCurrentPrincipal: makeLivePrincipalResolver(principal),
+      };
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache, no-transform",
@@ -454,16 +638,27 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
         "X-Accel-Buffering": "no",
       });
       res.flushHeaders();
-      sseClients.add(res);
+      sseClients.add(sseClient);
       res.write(`data: ${JSON.stringify({
         type: "agents",
-        agents: registry.listPublicAgents(),
-        subagents: registry.listPublicSubagents(),
+        agents: filterAgentsForPrincipal(registry.listPublicAgents(), principal),
+        subagents: filterSubagentsForPrincipal(registry.listPublicSubagents(), principal),
+        auth: toPublicAuthInfo(principal),
       })}\n\n`);
       const heartbeat = setInterval(() => {
         if (res.destroyed || res.writableEnded) {
           clearInterval(heartbeat);
-          sseClients.delete(res);
+          sseClients.delete(sseClient);
+          return;
+        }
+        const live = sseClient.resolveCurrentPrincipal();
+        if (!live) {
+          clearInterval(heartbeat);
+          sseClients.delete(sseClient);
+          try {
+            res.write(`data: ${JSON.stringify({ type: "auth_revoked" })}\n\n`);
+            res.end();
+          } catch { /* ignore */ }
           return;
         }
         try { res.write(":\n\n"); } catch { /* ignore */ }
@@ -471,7 +666,7 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
       heartbeat.unref?.();
       const cleanup = () => {
         clearInterval(heartbeat);
-        sseClients.delete(res);
+        sseClients.delete(sseClient);
       };
       req.once("close", cleanup);
       res.once("close", cleanup);
@@ -486,13 +681,15 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
       writeJson(res, 200, {
         hub: true,
         serverVersion,
-        agents: registry.listPublicAgents(),
-        subagents: registry.listPublicSubagents(),
+        auth: toPublicAuthInfo(principal),
+        agents: filterAgentsForPrincipal(registry.listPublicAgents(), principal),
+        subagents: filterSubagentsForPrincipal(registry.listPublicSubagents(), principal),
       });
       return;
     }
 
     if (method === "POST" && pathname === "/_hub/api/agents") {
+      if (!requireAdminPrincipal(principal, res)) return;
       try {
         const body = await readJsonBody(req);
         if (typeof body.id !== "string" || !body.id.trim()) {
@@ -513,7 +710,12 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
 
     const browseMatch = /^\/_hub\/api\/agents\/([^/]+)\/browse-dirs$/.exec(pathname);
     if (method === "GET" && browseMatch) {
+      if (!requireAdminPrincipal(principal, res)) return;
       const agentId = decodeURIComponent(browseMatch[1]);
+      if (!canAccessHubAgent(principal, agentId)) {
+        writeJson(res, 403, { error: `Access denied for agent "${agentId}"`, code: "hub_agent_forbidden", agentId });
+        return;
+      }
       const tunnel = registry.getTunnel(agentId);
       if (!tunnel || !tunnel.isOpen()) {
         writeJson(res, 503, { error: `Agent "${agentId}" is currently offline.`, code: "hub_agent_offline" });
@@ -533,7 +735,12 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
 
     const projectsMatch = /^\/_hub\/api\/agents\/([^/]+)\/projects$/.exec(pathname);
     if (method === "GET" && projectsMatch) {
+      if (!requireAdminPrincipal(principal, res)) return;
       const agentId = decodeURIComponent(projectsMatch[1]);
+      if (!canAccessHubAgent(principal, agentId)) {
+        writeJson(res, 403, { error: `Access denied for agent "${agentId}"`, code: "hub_agent_forbidden", agentId });
+        return;
+      }
       const tunnel = registry.getTunnel(agentId);
       if (!tunnel || !tunnel.isOpen()) {
         writeJson(res, 503, { error: `Agent "${agentId}" is currently offline.`, code: "hub_agent_offline" });
@@ -573,7 +780,12 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
 
     const inspectCwdMatch = /^\/_hub\/api\/agents\/([^/]+)\/inspect-cwd$/.exec(pathname);
     if (method === "POST" && inspectCwdMatch) {
+      if (!requireAdminPrincipal(principal, res)) return;
       const agentId = decodeURIComponent(inspectCwdMatch[1]);
+      if (!canAccessHubAgent(principal, agentId)) {
+        writeJson(res, 403, { error: `Access denied for agent "${agentId}"`, code: "hub_agent_forbidden", agentId });
+        return;
+      }
       const tunnel = registry.getTunnel(agentId);
       if (!tunnel || !tunnel.isOpen()) {
         writeJson(res, 503, { error: `Agent "${agentId}" is currently offline.`, code: "hub_agent_offline" });
@@ -631,6 +843,7 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
     }
 
     if (method === "POST" && pathname === "/_hub/api/agents/reorder") {
+      if (!requireAdminPrincipal(principal, res)) return;
       try {
         const body = await readJsonBody(req);
         if (!Array.isArray(body.ids) || body.ids.some((id) => typeof id !== "string")) {
@@ -647,6 +860,7 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
 
     const rotateMatch = /^\/_hub\/api\/agents\/([^/]+)\/rotate-token$/.exec(pathname);
     if (method === "POST" && rotateMatch) {
+      if (!requireAdminPrincipal(principal, res)) return;
       const agentId = decodeURIComponent(rotateMatch[1]);
       const rotated = registry.rotateToken(agentId);
       if (!rotated) {
@@ -661,6 +875,10 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
     if (agentMatch) {
       const agentId = decodeURIComponent(agentMatch[1]);
       if (method === "GET") {
+        if (!canAccessHubAgent(principal, agentId)) {
+          writeJson(res, 403, { error: `Access denied for agent "${agentId}"`, code: "hub_agent_forbidden", agentId });
+          return;
+        }
         const found = registry.getPublicAgent(agentId);
         if (!found) {
           writeJson(res, 404, { error: `Agent "${agentId}" not found` });
@@ -669,6 +887,7 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
         writeJson(res, 200, { agent: found });
         return;
       }
+      if (!requireAdminPrincipal(principal, res)) return;
       if (method === "PATCH") {
         try {
           const body = await readJsonBody(req);
@@ -698,8 +917,12 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
     }
 
     // -----------------------------------------------------------------------
-    // Named exposed subagents CRUD (N per host, folder-scoped + preset prompt)
+    // Named exposed subagents CRUD (admin only)
     // -----------------------------------------------------------------------
+
+    if (pathname === "/_hub/api/subagents" || pathname.startsWith("/_hub/api/subagents/")) {
+      if (!requireAdminPrincipal(principal, res)) return;
+    }
 
     if (method === "GET" && pathname === "/_hub/api/subagents") {
       writeJson(res, 200, { subagents: registry.listPublicSubagents() });
@@ -779,6 +1002,96 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Hub access tokens CRUD (admin only)
+    // -----------------------------------------------------------------------
+
+    if (pathname === "/_hub/api/tokens" || pathname.startsWith("/_hub/api/tokens/")) {
+      if (!requireAdminPrincipal(principal, res)) return;
+
+      if (method === "GET" && pathname === "/_hub/api/tokens") {
+        writeJson(res, 200, { tokens: registry.listPublicAccessTokens() });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/_hub/api/tokens") {
+        try {
+          const body = await readJsonBody(req);
+          const role = body.role === "admin" ? "admin" : "member";
+          const rawAgents = Array.isArray(body.agents) ? body.agents.map(String) : [];
+          const created = registry.createAccessToken({
+            id: typeof body.id === "string" ? body.id : undefined,
+            name: typeof body.name === "string" ? body.name : "",
+            description: typeof body.description === "string" ? body.description : undefined,
+            role: role as HubAccessRole,
+            agents: rawAgents,
+            enabled: typeof body.enabled === "boolean" ? body.enabled : true,
+            expiresAt: body.expiresAt === null || typeof body.expiresAt === "string" ? body.expiresAt : undefined,
+          });
+          writeJson(res, 201, created);
+        } catch (error) {
+          writeJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+        }
+        return;
+      }
+
+      const rotateTokMatch = /^\/_hub\/api\/tokens\/([^/]+)\/rotate$/.exec(pathname);
+      if (method === "POST" && rotateTokMatch) {
+        const tokenId = decodeURIComponent(rotateTokMatch[1]);
+        const rotated = registry.rotateAccessToken(tokenId);
+        if (!rotated) {
+          writeJson(res, 404, { error: `Access token "${tokenId}" not found` });
+          return;
+        }
+        writeJson(res, 200, rotated);
+        return;
+      }
+
+      const tokMatch = /^\/_hub\/api\/tokens\/([^/]+)$/.exec(pathname);
+      if (tokMatch) {
+        const tokenId = decodeURIComponent(tokMatch[1]);
+        if (method === "GET") {
+          const found = registry.getPublicAccessToken(tokenId);
+          if (!found) {
+            writeJson(res, 404, { error: `Access token "${tokenId}" not found` });
+            return;
+          }
+          writeJson(res, 200, { accessToken: found });
+          return;
+        }
+        if (method === "PATCH") {
+          try {
+            const body = await readJsonBody(req);
+            const updated = registry.updateAccessToken(tokenId, {
+              ...(typeof body.name === "string" ? { name: body.name } : {}),
+              ...(typeof body.description === "string" ? { description: body.description } : {}),
+              ...(body.role === "admin" || body.role === "member" ? { role: body.role } : {}),
+              ...(Array.isArray(body.agents) ? { agents: body.agents.map(String) } : {}),
+              ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+              ...(body.expiresAt === null || typeof body.expiresAt === "string" ? { expiresAt: body.expiresAt } : {}),
+            });
+            if (!updated) {
+              writeJson(res, 404, { error: `Access token "${tokenId}" not found` });
+              return;
+            }
+            writeJson(res, 200, { accessToken: updated });
+          } catch (error) {
+            writeJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+          }
+          return;
+        }
+        if (method === "DELETE") {
+          const deleted = registry.deleteAccessToken(tokenId);
+          if (!deleted) {
+            writeJson(res, 404, { error: `Access token "${tokenId}" not found` });
+            return;
+          }
+          writeJson(res, 200, { ok: true });
+          return;
+        }
+      }
+    }
+
     writeJson(res, 404, { error: "Unknown Hub API route" });
   };
 
@@ -822,20 +1135,62 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
       return;
     }
 
+    if (pathname === "/api/web-auth") {
+      void handleWebAuthApi(req, res);
+      return;
+    }
+
     if (pathname.startsWith("/_hub/api/")) {
       void handleHubApi(req, res, pathname, rawUrl);
       return;
     }
 
-    if (isHubLocalPath(pathname)) {
+    if (isHubPageRoute(pathname)) {
+      const authEnabled = isHubAuthEnabled(password, registry);
+      if (authEnabled) {
+        const resolved = resolveHubPrincipal(req, {
+          password,
+          registry,
+          throttleState,
+          allowCredentialHeaders: false,
+        });
+        const authenticated = resolved.status === "authenticated";
+        if (pathname === "/login" && authenticated) {
+          res.writeHead(302, { Location: "/", "Cache-Control": "no-store" });
+          res.end();
+          return;
+        }
+        if (pathname === "/" && !authenticated) {
+          const parsedUrl = new URL(rawUrl, "http://hub.local");
+          const nextTarget = parsedUrl.search ? `/?${parsedUrl.searchParams.toString()}` : "";
+          const location = nextTarget ? `/login?next=${encodeURIComponent(nextTarget)}` : "/login";
+          res.writeHead(302, { Location: location, "Cache-Control": "no-store" });
+          res.end();
+          return;
+        }
+      } else if (pathname === "/login") {
+        res.writeHead(302, { Location: "/", "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
+      proxyHttpDirect(req, res, uiTarget);
+      return;
+    }
+
+    if (isHubLocalStaticOrUiPath(pathname)) {
+      if (pathname === "/api/push" || pathname.startsWith("/api/push/")) {
+        const principal = requireAuthenticatedPrincipal(req, res);
+        if (!principal) return;
+      }
       proxyHttpDirect(req, res, uiTarget);
       return;
     }
 
     const previewToken = isHtmlPreviewPath(pathname);
-    if (!previewToken && !isBrowserAuthenticated(req, password)) {
-      writeJson(res, 401, { error: "Authentication required", code: SIGNED_OUT_CODE });
-      return;
+    let principal: HubAuthPrincipal | null = null;
+    if (!previewToken) {
+      principal = requireAuthenticatedPrincipal(req, res);
+      if (!principal) return;
     }
 
     const { agentFromQuery, rewrittenUrl } = stripInternalAgentParam(rawUrl);
@@ -844,6 +1199,15 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
       writeJson(res, 503, {
         error: "No agent selected. Connect and select a Pi agent in the Hub switcher.",
         code: "hub_no_agent_selected",
+      });
+      return;
+    }
+
+    if (principal && !canAccessHubAgent(principal, agentId)) {
+      writeJson(res, 403, {
+        error: `Access denied for agent "${agentId}".`,
+        code: "hub_agent_forbidden",
+        agentId,
       });
       return;
     }
@@ -912,7 +1276,7 @@ export function createHubServer(options: HubServerOptions): HubServerInstance {
       delegations.shutdown();
       unsubscribeRegistry();
       for (const client of Array.from(sseClients)) {
-        try { client.end(); } catch { /* ignore */ }
+        try { client.res.end(); } catch { /* ignore */ }
       }
       sseClients.clear();
       registry.closeAllTunnels("hub shutting down");

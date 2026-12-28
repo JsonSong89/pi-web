@@ -239,7 +239,31 @@ pi -e /path/to/pi-web/hub/extensions/pi-hub-remote-agents.ts
 
 ---
 
-## 五、常见问题排查
+## 五、多访问 Token 与按 Agent 颗粒度授权
+
+除全局超级管理员密码 `PI_WEB_PASSWORD` 外，Hub 支持签发任意多个独立的**访问 Token（`pihub_tok_...`）**，为不同协作者或自动化脚本分配细粒度的 Agent 授权范围：
+
+- **角色区分**：
+  - **管理员（`admin`）**：拥有全部 Agent（`*`）及 Hub 管理权限（增删改节点、暴露子 Agent、管理访问 Token）。`PI_WEB_PASSWORD` 始终作为超级管理员。
+  - **普通访问（`member`）**：仅可查看和使用被授权的 Agent（可设为 `["*"]` 授权全部，或指定节点列表如 `["ali-m", "win-local"]`），不可访问未授权节点（返回 `403`），也不可修改 Hub 节点、子 Agent 或 Token 配置。
+- **管理入口**：管理员登录 Hub 后，打开左上角切换器 → **「+ 管理 / 接入节点…」** → 切到 **「访问 Token」** 标签页，可创建、编辑授权范围、启停、重置与删除（明文仅创建/重置时展示一次，磁盘 `~/.pi-hub/agents.json` 仅保存 SHA-256 哈希）。
+- **实时吊销**：停用、删除、重置或修改某个 Token 的授权范围后，已登录的浏览器会话与 SSE 推送会立即生效（被吊销的会话会实时跳转回 `/login`）。
+- **登录与 API 调用方式**：
+  - **浏览器登录**：在 `/login` 单输入框直接粘贴 `PI_WEB_PASSWORD` 或任意有效的 `pihub_tok_...` 即可。
+  - **Bearer 鉴权**：
+    ```bash
+    # 查看当前 Token 可见的节点
+    curl -H "Authorization: Bearer pihub_tok_xxx" https://hub.example.com/_hub/api/agents
+
+    # 访问被授权的指定节点
+    curl -H "Authorization: Bearer pihub_tok_xxx" -H "X-Pi-Agent: ali-m" https://hub.example.com/api/home
+    ```
+  - **Basic Auth**：`curl -u "pi:pihub_tok_xxx" https://hub.example.com/_hub/api/agents`
+- **管理 REST API**（需管理员凭据）：`GET / POST /_hub/api/tokens`、`GET / PATCH / DELETE /_hub/api/tokens/:id`、`POST /_hub/api/tokens/:id/rotate`。
+
+---
+
+## 六、常见问题排查
 
 - **新建子 Agent 时“浏览远端目录”按钮置灰**：说明所选主机节点当前为离线状态；仍可手动输入路径，待主机上线后即可校验和调用。
 - **调用子 Agent 报错 `Host refused session creation`**：检查目标主机上该 `cwd` 路径是否存在，或点击编辑表单中的 **「校验目录」** 确认。

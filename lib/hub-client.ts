@@ -8,6 +8,29 @@
 import { clearSessionViewCache } from "./session-view-cache";
 
 export type HubToolPreset = "default" | "read-only" | string[];
+export type HubAccessRole = "admin" | "member";
+
+export interface HubAuthPublicInfo {
+  kind: "open" | "password" | "token";
+  role: HubAccessRole;
+  agents: string[];
+  tokenId?: string;
+  name?: string;
+}
+
+export interface HubAccessTokenInfo {
+  id: string;
+  name: string;
+  description: string;
+  tokenPrefix: string;
+  role: HubAccessRole;
+  agents: string[];
+  enabled: boolean;
+  expired: boolean;
+  expiresAt: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
 
 export interface HubAgentInfo {
   id: string;
@@ -77,6 +100,7 @@ export interface HubStateSnapshot {
   subagents: readonly HubExposedSubagentInfo[];
   activeAgent: string | null;
   serverVersion: string | null;
+  auth: HubAuthPublicInfo | null;
 }
 
 const HUB_AGENT_COOKIE = "pi_hub_agent";
@@ -89,6 +113,7 @@ let state: HubStateSnapshot = {
   subagents: [],
   activeAgent: null,
   serverVersion: null,
+  auth: null,
 };
 
 let initialized = false;
@@ -123,6 +148,10 @@ export function subscribeHubState(listener: () => void): () => void {
 
 export function getActiveHubAgent(): string | null {
   return state.status === "hub" ? state.activeAgent : null;
+}
+
+export function isHubAdminUser(snapshot: HubStateSnapshot = state): boolean {
+  return snapshot.auth ? snapshot.auth.role === "admin" : true;
 }
 
 export function isValidHubAgentId(value: string): boolean {
@@ -230,12 +259,29 @@ function openHubEventStream(): void {
         type?: string;
         agents?: HubAgentInfo[];
         subagents?: HubExposedSubagentInfo[];
+        auth?: HubAuthPublicInfo;
       };
+      if (data.type === "auth_revoked") {
+        es.close();
+        if (hubEventSource === es) hubEventSource = null;
+        window.location.replace(`/login?next=${encodeURIComponent(`${window.location.pathname}${window.location.search}`)}`);
+        return;
+      }
       if (data.type === "agents" && Array.isArray(data.agents)) {
         const nextAgents = data.agents;
         const nextSubagents = Array.isArray(data.subagents) ? data.subagents : state.subagents;
+        const nextAuth = data.auth ?? state.auth;
         let nextActive = state.activeAgent;
-        if (!nextActive && !readAgentFromUrl()) {
+        const activeStillAllowed = Boolean(
+          nextActive && (nextAuth?.agents.includes("*") || nextAgents.some((a) => a.id === nextActive)),
+        );
+        if (nextActive && !activeStillAllowed) {
+          const fallback = nextAgents.find((a) => a.status === "online")?.id ?? null;
+          nextActive = fallback;
+          setAgentCookie(nextActive);
+          syncUrlToAgent(nextActive, true);
+          clearSessionViewCache();
+        } else if (!nextActive && !readAgentFromUrl()) {
           const firstOnline = nextAgents.find((a) => a.status === "online");
           if (firstOnline) {
             nextActive = firstOnline.id;
@@ -243,7 +289,7 @@ function openHubEventStream(): void {
             setAgentCookie(nextActive);
           }
         }
-        setState({ agents: nextAgents, subagents: nextSubagents, activeAgent: nextActive });
+        setState({ agents: nextAgents, subagents: nextSubagents, activeAgent: nextActive, auth: nextAuth });
       }
     } catch {
       // Ignore malformed SSE payload.
@@ -291,16 +337,18 @@ export async function initHubClient(): Promise<HubStateSnapshot> {
     const payload = await res.json() as {
       hub?: boolean;
       serverVersion?: string;
+      auth?: HubAuthPublicInfo;
       agents?: HubAgentInfo[];
       subagents?: HubExposedSubagentInfo[];
     };
     if (!payload.hub) {
-      setState({ status: "standalone", agents: [], subagents: [], activeAgent: null });
+      setState({ status: "standalone", agents: [], subagents: [], activeAgent: null, auth: null });
       return state;
     }
 
     const agents = Array.isArray(payload.agents) ? payload.agents : [];
     const subagents = Array.isArray(payload.subagents) ? payload.subagents : [];
+    const auth = payload.auth ?? null;
     const fromUrl = readAgentFromUrl();
     const firstOnline = agents.find((a) => a.status === "online")?.id ?? null;
     const activeAgent = fromUrl ?? firstOnline;
@@ -317,6 +365,7 @@ export async function initHubClient(): Promise<HubStateSnapshot> {
       subagents,
       activeAgent,
       serverVersion: payload.serverVersion ?? null,
+      auth,
     });
     openHubEventStream();
     return state;
@@ -536,6 +585,91 @@ export async function inspectRemoteAgentCwd(agentId: string, cwd: string): Promi
   return body;
 }
 
+// ---------------------------------------------------------------------------
+// Hub access tokens API (admin only)
+// ---------------------------------------------------------------------------
+
+export async function listHubAccessTokens(): Promise<HubAccessTokenInfo[]> {
+  const res = await nativeFetch("/_hub/api/tokens", { cache: "no-store" });
+  const body = await res.json().catch(() => ({})) as { tokens?: HubAccessTokenInfo[]; error?: string };
+  if (!res.ok) {
+    throw new Error(body.error ?? `Failed to load access tokens (HTTP ${res.status})`);
+  }
+  return Array.isArray(body.tokens) ? body.tokens : [];
+}
+
+export async function createHubAccessToken(input: {
+  name: string;
+  description?: string;
+  role: HubAccessRole;
+  agents: string[];
+  enabled?: boolean;
+  expiresAt?: string | null;
+}): Promise<{ accessToken: HubAccessTokenInfo; token: string }> {
+  const res = await nativeFetch("/_hub/api/tokens", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const body = await res.json().catch(() => ({})) as {
+    accessToken?: HubAccessTokenInfo;
+    token?: string;
+    error?: string;
+  };
+  if (!res.ok || !body.accessToken || !body.token) {
+    throw new Error(body.error ?? `Failed to create access token (HTTP ${res.status})`);
+  }
+  return { accessToken: body.accessToken, token: body.token };
+}
+
+export async function updateHubAccessToken(
+  id: string,
+  patch: {
+    name?: string;
+    description?: string;
+    role?: HubAccessRole;
+    agents?: string[];
+    enabled?: boolean;
+    expiresAt?: string | null;
+  },
+): Promise<HubAccessTokenInfo> {
+  const res = await nativeFetch(`/_hub/api/tokens/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  const body = await res.json().catch(() => ({})) as { accessToken?: HubAccessTokenInfo; error?: string };
+  if (!res.ok || !body.accessToken) {
+    throw new Error(body.error ?? `Failed to update access token (HTTP ${res.status})`);
+  }
+  return body.accessToken;
+}
+
+export async function rotateHubAccessToken(id: string): Promise<{ accessToken: HubAccessTokenInfo; token: string }> {
+  const res = await nativeFetch(`/_hub/api/tokens/${encodeURIComponent(id)}/rotate`, {
+    method: "POST",
+  });
+  const body = await res.json().catch(() => ({})) as {
+    accessToken?: HubAccessTokenInfo;
+    token?: string;
+    error?: string;
+  };
+  if (!res.ok || !body.accessToken || !body.token) {
+    throw new Error(body.error ?? `Failed to rotate access token (HTTP ${res.status})`);
+  }
+  return { accessToken: body.accessToken, token: body.token };
+}
+
+export async function deleteHubAccessToken(id: string): Promise<void> {
+  const res = await nativeFetch(`/_hub/api/tokens/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({})) as { error?: string };
+    throw new Error(body.error ?? `Failed to delete access token (HTTP ${res.status})`);
+  }
+}
+
 export function buildHostConnectCommand(agentId: string, token: string, origin?: string): string {
   const baseOrigin = origin ?? (typeof window !== "undefined" ? window.location.origin : "https://your-hub.example.com");
   const wsUrl = baseOrigin.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
@@ -548,6 +682,13 @@ export function buildRelayConnectCommand(agentId: string, token: string, origin?
   return `pi-relay --hub ${wsUrl} --name ${agentId} --token ${token} --target http://127.0.0.1:30141`;
 }
 
+export function buildAccessTokenCurlExample(token: string, agentId?: string, origin?: string): string {
+  const baseOrigin = origin ?? (typeof window !== "undefined" ? window.location.origin : "https://your-hub.example.com");
+  const agentHeader = agentId && agentId !== "*" ? ` -H "X-Pi-Agent: ${agentId}"` : "";
+  const path = agentId && agentId !== "*" ? "/api/home" : "/_hub/api/agents";
+  return `curl -H "Authorization: Bearer ${token}"${agentHeader} ${baseOrigin}${path}`;
+}
+
 /** Test seam: reset module state cleanly. */
 export function resetHubClientForTests(): void {
   if (hubEventSource) {
@@ -555,6 +696,6 @@ export function resetHubClientForTests(): void {
     hubEventSource = null;
   }
   initialized = false;
-  state = { status: "probing", agents: [], subagents: [], activeAgent: null, serverVersion: null };
+  state = { status: "probing", agents: [], subagents: [], activeAgent: null, serverVersion: null, auth: null };
   (globalThis as { __piHubActiveAgent?: string | null }).__piHubActiveAgent = null;
 }

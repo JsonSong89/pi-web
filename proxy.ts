@@ -87,7 +87,7 @@ function routeRequest(request: NextRequest): NextResponse {
 
   const password = process.env.PI_WEB_PASSWORD;
   if (!isWebPasswordEnabled(password)) {
-    if (request.nextUrl.pathname === "/login") {
+    if (request.nextUrl.pathname === "/login" && process.env.PI_HUB_INTERNAL_UI !== "1") {
       return NextResponse.redirect(new URL("/", request.url));
     }
     return NextResponse.next();
