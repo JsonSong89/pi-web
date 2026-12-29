@@ -164,20 +164,6 @@ function readAgentFromUrl(): string | null {
   return isValidHubAgentId(raw) ? raw : null;
 }
 
-function readAgentFromCookie(): string | null {
-  if (typeof document === "undefined") return null;
-  for (const part of document.cookie.split(";")) {
-    const trimmed = part.trim();
-    const eq = trimmed.indexOf("=");
-    if (eq < 0 || trimmed.slice(0, eq) !== HUB_AGENT_COOKIE) continue;
-    let raw = trimmed.slice(eq + 1);
-    try { raw = decodeURIComponent(raw); } catch { /* keep raw */ }
-    raw = raw.trim().toLowerCase();
-    return isValidHubAgentId(raw) ? raw : null;
-  }
-  return null;
-}
-
 function setAgentCookie(agentId: string | null): void {
   if (typeof document === "undefined") return;
   const secure = window.location.protocol === "https:" ? "; Secure" : "";
@@ -185,7 +171,7 @@ function setAgentCookie(agentId: string | null): void {
     document.cookie = `${HUB_AGENT_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax${secure}`;
     return;
   }
-  document.cookie = `${HUB_AGENT_COOKIE}=${encodeURIComponent(agentId)}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+  document.cookie = `${HUB_AGENT_COOKIE}=${encodeURIComponent(agentId)}; Path=/; SameSite=Lax${secure}`;
 }
 
 function shouldRouteUrl(rawUrl: string): URL | null {
@@ -296,12 +282,9 @@ function openHubEventStream(): void {
           syncUrlToAgent(nextActive, true);
           clearSessionViewCache();
         } else if (!nextActive && !readAgentFromUrl()) {
-          const saved = readAgentFromCookie();
-          const next = saved && nextAgents.some((a) => a.id === saved)
-            ? saved
-            : nextAgents.find((a) => a.status === "online")?.id;
-          if (next) {
-            nextActive = next;
+          const firstOnline = nextAgents.find((a) => a.status === "online");
+          if (firstOnline) {
+            nextActive = firstOnline.id;
             syncUrlToAgent(nextActive, false);
             setAgentCookie(nextActive);
           }
@@ -367,9 +350,10 @@ export async function initHubClient(): Promise<HubStateSnapshot> {
     const subagents = Array.isArray(payload.subagents) ? payload.subagents : [];
     const auth = payload.auth ?? null;
     const fromUrl = readAgentFromUrl();
-    const saved = fromUrl ?? readAgentFromCookie();
     const firstOnline = agents.find((a) => a.status === "online")?.id ?? null;
-    const activeAgent = saved && agents.some((a) => a.id === saved) ? saved : firstOnline;
+    // The URL carries the active agent per window; never read the shared cookie here,
+    // or switching in one tab would change what another tab reloads into.
+    const activeAgent = fromUrl ?? firstOnline;
 
     installNetworkShims();
     setAgentCookie(activeAgent);
