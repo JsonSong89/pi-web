@@ -144,7 +144,7 @@ pi-relay \
   --target http://127.0.0.1:30141
 ```
 
-> 使用纯 `pi-relay` 桥接**官方原版 `@agegr/pi-web`** 时：远程管理及被作为子 Agent 调用开箱即用；如需让该节点也能主动调用其他暴露子 Agent，可执行一次 `pi-relay install-extension`（将 `pi-hub-remote-agents.ts` 安装到 `~/.pi/agent/extensions/`），并在启动本地 `pi-web` 时配置 `PI_HUB_URL`、`PI_HUB_AGENT_ID`、`PI_HUB_AGENT_TOKEN`。
+> 使用纯 `pi-relay` 桥接**官方原版 `@agegr/pi-web`** 时：远程管理及被作为子 Agent 调用开箱即用；如需让该节点也能主动调用其他暴露子 Agent，执行一次 `pi-relay install-extension`（将 `pi-hub-remote-agents.ts` 安装到 `~/.pi/agent/extensions/`）即可。`pi-relay` 启动时会把连接信息写入 `~/.pi-hub/relay.json`（权限 600），扩展会自动读取该文件，无需再给本地 `pi-web` 手动注入 `PI_HUB_*` 环境变量；首次安装扩展后需重载已有会话或新开会话。Fork 版 `pi-web` 内置了该扩展加载逻辑，`/reload` 或新会话会自动生效。
 
 #### 环境变量等价写法
 
@@ -178,7 +178,7 @@ pi-web host
    - **工具权限**：`默认（加载该项目完整工具与扩展）` 或 `只读（read, grep, find, ls）`；
    - **默认模型（可选）**：格式 `provider/modelId`，留空则使用目标主机的默认模型；
    - **并发上限 / 超时上限**：限制该子 Agent 的并发任务数与单次最大执行时间。
-3. 点击 **「确认暴露」** 后立即生效，**所有已接入节点无需 `/reload`**，下一轮对话即自动感知到该子 Agent。
+3. 点击 **「确认暴露」** 后立即生效：已加载 `RemoteAgent` 扩展的节点，**下一轮对话自动感知**该子 Agent（无需 `/reload`）；如果节点是首次接入或此前没有扩展，需重启本地 `pi-web`/`pi-relay`，并新开会话或 `/reload` 一次。
 
 ### 2. 配置文件结构参考（`~/.pi-hub/agents.json`）
 
@@ -265,6 +265,7 @@ pi -e /path/to/pi-web/hub/extensions/pi-hub-remote-agents.ts
 
 ## 六、常见问题排查
 
+- **配置了子 Agent，但 LLM 不识别**：先确认该节点已加载 `RemoteAgent` 扩展。`pi-web host` 模式自动内置；`pi-relay` + 官方原版 `pi-web` 需执行一次 `pi-relay install-extension`，然后重启 `pi-relay` 并新开会话或 `/reload`。可以让模型调用 `list_remote_agents` 验证当前可见的子 Agent 列表。
 - **新建子 Agent 时“浏览远端目录”按钮置灰**：说明所选主机节点当前为离线状态；仍可手动输入路径，待主机上线后即可校验和调用。
 - **调用子 Agent 报错 `Host refused session creation`**：检查目标主机上该 `cwd` 路径是否存在，或点击编辑表单中的 **「校验目录」** 确认。
 - **远端 `pi-web` 提示未信任项目目录**：首次在某个项目文件夹运行带项目级 `.pi/` 扩展或 MCP 的任务前，可在 Hub 左上角切换到该主机并在界面中完成一次项目信任授权。

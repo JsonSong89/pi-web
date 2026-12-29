@@ -416,7 +416,8 @@ test("Phase 2: N folder-scoped subagents per host, preset prompt, open access, r
     token: callerToken,
   });
 
-  const promptAddendum = await handlers.get("before_agent_start")();
+  const promptAddendum = await handlers.get("before_agent_start")({ systemPrompt: "BASE SYSTEM PROMPT" });
+  assert.match(promptAddendum.systemPrompt, /^BASE SYSTEM PROMPT/);
   assert.match(promptAddendum.systemPrompt, /cuda-bench/);
   assert.match(promptAddendum.systemPrompt, /docker-ops/);
   assert.match(promptAddendum.systemPrompt, /\/srv\/gpu-4090\/bench/);

@@ -87,6 +87,38 @@ function readVersions(pkgDir) {
   return { piWebVersion, piVersion };
 }
 
+function relayConfigPath(env = process.env) {
+  return env.PI_HUB_RELAY_CONFIG?.trim() || path.join(os.homedir(), ".pi-hub", "relay.json");
+}
+
+function writeRelayConfig(opts) {
+  try {
+    const file = relayConfigPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, `${JSON.stringify({
+      hubUrl: opts.hub,
+      agentId: opts.name,
+      token: opts.token,
+      targetUrl: opts.target,
+      pid: process.pid,
+      updatedAt: new Date().toISOString(),
+    }, null, 2)}\n`, { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+  } catch (err) {
+    console.warn(`[pi-relay] could not write ${relayConfigPath()}: ${err instanceof Error ? err.message : err}`);
+  }
+}
+
+function clearRelayConfig() {
+  try {
+    const file = relayConfigPath();
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && parsed.pid === process.pid) fs.rmSync(file, { force: true });
+  } catch {
+    // Missing or already replaced.
+  }
+}
+
 function installExtension(pkgDir, destDir) {
   const src = path.join(pkgDir, "hub", "extensions", "pi-hub-remote-agents.ts");
   if (!fs.existsSync(src)) {
@@ -130,6 +162,7 @@ async function main(argv = process.argv.slice(2)) {
   const relayEntry = fs.existsSync(relayMjs) ? relayMjs : path.join(pkgDir, "relay", "client.ts");
   const { RelayClient } = await import(pathToFileURL(relayEntry).href);
 
+  writeRelayConfig(opts);
   console.info(`[pi-relay:${opts.name}] relaying ${opts.target} -> ${opts.hub}`);
   const client = new RelayClient({
     hubUrl: opts.hub,
@@ -146,6 +179,7 @@ async function main(argv = process.argv.slice(2)) {
 
   const shutdown = async () => {
     await client.stop();
+    clearRelayConfig();
     process.exit(0);
   };
   process.once("SIGINT", () => void shutdown());

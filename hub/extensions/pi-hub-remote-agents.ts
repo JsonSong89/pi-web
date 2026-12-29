@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Type } from "typebox";
 import {
   defineTool,
@@ -71,10 +74,33 @@ export function toHubHttpBaseUrl(rawUrl: string): string {
   return parsed.toString().replace(/\/+$/, "");
 }
 
+interface RelayConfigFile {
+  hubUrl?: string;
+  agentId?: string;
+  token?: string;
+}
+
+function readRelayConfigFile(env: NodeJS.ProcessEnv): RelayConfigFile | null {
+  const filePath = env.PI_HUB_RELAY_CONFIG?.trim() || path.join(os.homedir(), ".pi-hub", "relay.json");
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const raw = parsed as Record<string, unknown>;
+    return {
+      ...(typeof raw.hubUrl === "string" ? { hubUrl: raw.hubUrl } : {}),
+      ...(typeof raw.agentId === "string" ? { agentId: raw.agentId } : {}),
+      ...(typeof raw.token === "string" ? { token: raw.token } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function resolveHubExtensionConfig(env: NodeJS.ProcessEnv = process.env): HubExtensionConfig | null {
-  const rawUrl = env.PI_HUB_URL?.trim();
-  const agentId = env.PI_HUB_AGENT_ID?.trim().toLowerCase();
-  const token = env.PI_HUB_AGENT_TOKEN?.trim();
+  const file = readRelayConfigFile(env);
+  const rawUrl = env.PI_HUB_URL?.trim() || file?.hubUrl?.trim() || "";
+  const agentId = (env.PI_HUB_AGENT_ID?.trim() || file?.agentId?.trim() || "").toLowerCase();
+  const token = env.PI_HUB_AGENT_TOKEN?.trim() || file?.token?.trim() || "";
   if (!rawUrl || !agentId || !token) return null;
   try {
     return {
@@ -279,15 +305,16 @@ export function registerHubRemoteAgentsTools(pi: ExtensionAPI, explicitConfig?: 
 
   // Inject the up-to-date catalog of exposed folder-scoped subagents into each turn
   // so newly configured roles are immediately discoverable without /reload.
-  pi.on("before_agent_start", async () => {
-    const subagents = await fetchSubagents(false);
+  // `before_agent_start`'s systemPrompt replaces the whole prompt, so append to the current one.
+  pi.on("before_agent_start", async (event) => {
+    const subagents = await fetchSubagents(true);
     if (subagents.length === 0) return;
-    return {
-      systemPrompt:
-        `\n\n## Remote Pi Subagents Available via Hub\n`
-        + `You can delegate tasks to named, project-scoped Pi subagents exposed on Pi Web Hub using the \`RemoteAgent\` tool (and inspect or control them with \`list_remote_agents\`, \`get_remote_agent_result\`, \`steer_remote_agent\`, \`stop_remote_agent\`). Each subagent runs in its configured project folder with its own project skills, extensions, and role instructions.\n`
-        + `Currently exposed remote subagents:\n${formatSubagentsList(subagents)}`,
-    };
+    const section =
+      `## Remote Pi Subagents Available via Hub\n`
+      + `You can delegate tasks to named, project-scoped Pi subagents exposed on Pi Web Hub using the \`RemoteAgent\` tool (and inspect or control them with \`list_remote_agents\`, \`get_remote_agent_result\`, \`steer_remote_agent\`, \`stop_remote_agent\`). Each subagent runs in its configured project folder with its own project skills, extensions, and role instructions.\n`
+      + `Currently exposed remote subagents:\n${formatSubagentsList(subagents)}`;
+    const current = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
+    return { systemPrompt: current ? `${current}\n\n${section}` : section };
   });
 
   pi.registerTool(defineTool({

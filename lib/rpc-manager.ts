@@ -30,10 +30,7 @@ import {
   createSubagentExtension,
   preferPiWebSubagentExtension,
 } from "./subagent-extension";
-import {
-  createHubRemoteAgentsExtension,
-  isHubRemoteAgentsEnabled,
-} from "../hub/extensions/pi-hub-remote-agents";
+import { createHubRemoteAgentsExtension } from "../hub/extensions/pi-hub-remote-agents";
 import {
   listSubagentProfiles,
   hasSubagentResourceSnapshot,
@@ -967,7 +964,7 @@ export async function startRpcSession(
                 () => listSubagentProfiles(sessionCwd),
                 isBuiltInSubagentsEnabled,
               ),
-              ...(isHubRemoteAgentsEnabled() ? [createHubRemoteAgentsExtension()] : []),
+              createHubRemoteAgentsExtension(),
             ],
             extensionsOverride: (base) => preferUserPowerShellExtension(
               preferUserBashExtension(preferPiWebSubagentExtension(base)),
